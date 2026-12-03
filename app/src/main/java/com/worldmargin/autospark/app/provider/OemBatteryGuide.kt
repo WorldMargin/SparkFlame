@@ -145,12 +145,25 @@ object OemBatteryGuide {
         return openBatteryOptimizationList(context)
     }
 
-    /** 跳转系统电池优化列表（让用户自己找本 App，适合通用 Android）。 */
-    fun openBatteryOptimizationList(context: Context): Boolean {
+    /**
+     * 跳转【厂商电池管理】页（与原生电池优化是两套独立开关，必须分别设置）。
+     *
+     * 用标准 intent ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS，各 ROM 映射不同：
+     * - vivo / iQOO → com.iqoo.powersaving.BackgroundHighUsageActivity（后台耗电管理，
+     *   把本 App 设为「允许后台高耗电」；实测与 AOSP deviceidle 白名单不联动）
+     * - 小米 → 电池优化列表
+     * - 原生 Android → 忽略电池优化列表
+     *
+     * 与 [requestIgnoreBatteryOptimizations]（原生弹窗）互补：先厂商、后原生。
+     */
+    fun openVendorBatterySettings(context: Context): Boolean {
         val intent =
             Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching { context.startActivity(intent) }.isSuccess
     }
+
+    /** 跳转系统电池优化列表（让用户自己找本 App，适合通用 Android）。 */
+    fun openBatteryOptimizationList(context: Context): Boolean = openVendorBatterySettings(context)
 
     /** 手动路径兜底：跳转失败时给用户看的文字说明。 */
     fun manualPath(): String =

@@ -222,6 +222,11 @@ data class SparkConfig(
     /** 定时自启的时刻（分钟，0-1439），默认 08:00。 */
     val autoWakeMinute: Int = 480,
     /**
+     * 定时自启策略：false=保守（只在设定时刻由 alarm 触发一次，延迟由系统决定）；
+     * true=激进（新一天里借每次系统唤醒窗口尽力 fork，直到当天成功续火花为止）。
+     */
+    val autoWakeAggressive: Boolean = false,
+    /**
      * 宿主（抖音进程）最近一次运行的简报：快照刷新是否成功、失败原因、续火花结果。
      * 本机 LSPosed 日志不可用，这是唯一能让管理界面看到宿主侧状态的通道。
      */
@@ -500,9 +505,16 @@ data class SparkConfig(
                 "$declaration\nctx.functions.${fn.name} = ${fn.name};"
             }
 
-    /** 当前在「已选目标」里的会话（单聊、按判定或手动归属；已隐藏的不算）。 */
+    /**
+     * 当前在「已选目标」里的会话（单聊、有火花；已隐藏/固定不发的不算）。
+     * 注意：只要"有火花"就常驻，不因"今天已续/已燃"而自动移除——
+     * 会话离开已选目标只有两条路：火花彻底消失、或用户手动移出（forcedSkip）。
+     */
     fun selectedIds(): Set<String> =
-        snapshots.filter { !it.isGroup && !it.isHidden && needsRenewal(it) }.map { it.conversationId }.toSet()
+        snapshots
+            .filter { !it.isGroup && !it.isHidden && it.hasSpark && it.conversationId !in forcedSkip }
+            .map { it.conversationId }
+            .toSet()
 
     /**
      * 数据保留策略：
@@ -828,6 +840,7 @@ object ConfigCodec {
     private const val KEY_RES_DAYS = "resRefreshDays"
     private const val KEY_AUTO_WAKE_ENABLED = "autoWakeEnabled"
     private const val KEY_AUTO_WAKE_MINUTE = "autoWakeMinute"
+    private const val KEY_AUTO_WAKE_AGGRESSIVE = "autoWakeAggressive"
     private const val KEY_MAX_COMMITS = "maxCommits"
     private const val KEY_HOST_NOTE = "hostNote"
     private const val KEY_HOST_NOTE_AT = "hostNoteAt"
@@ -1007,6 +1020,7 @@ object ConfigCodec {
             .put(KEY_RES_DAYS, config.resRefreshDays)
             .put(KEY_AUTO_WAKE_ENABLED, config.autoWakeEnabled)
             .put(KEY_AUTO_WAKE_MINUTE, config.autoWakeMinute)
+            .put(KEY_AUTO_WAKE_AGGRESSIVE, config.autoWakeAggressive)
             .put(KEY_MAX_COMMITS, config.maxCommits)
             .put(KEY_HOST_NOTE, config.hostNote)
             .put(KEY_HOST_NOTE_AT, config.hostNoteAt)
@@ -1179,6 +1193,7 @@ object ConfigCodec {
             resRefreshDays = root.optInt(KEY_RES_DAYS, 7).coerceIn(0, 90),
             autoWakeEnabled = root.optBoolean(KEY_AUTO_WAKE_ENABLED, false),
             autoWakeMinute = root.optInt(KEY_AUTO_WAKE_MINUTE, 480).coerceIn(0, 1439),
+            autoWakeAggressive = root.optBoolean(KEY_AUTO_WAKE_AGGRESSIVE, false),
             maxCommits = root.optInt(KEY_MAX_COMMITS, 3).coerceIn(1, 20),
             hostNote = root.optString(KEY_HOST_NOTE),
             hostNoteAt = root.optLong(KEY_HOST_NOTE_AT),

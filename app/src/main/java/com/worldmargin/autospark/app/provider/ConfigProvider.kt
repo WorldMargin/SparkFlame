@@ -50,6 +50,9 @@ object ConfigContract {
     /** 管理界面 → 抖音进程：请求刷新会话快照。 */
     const val ACTION_REFRESH_SNAPSHOT = "com.worldmargin.autospark.action.REFRESH_SNAPSHOT"
 
+    /** 定时自启 alarm fork 抖音后广播此 action，带时间戳（超 3 分钟按残留丢弃）。 */
+    const val ACTION_AUTO_WAKE_FIRE = "com.worldmargin.autospark.action.AUTO_WAKE_FIRE"
+
     /** 抖音进程 → 管理界面：快照已更新。 */
     const val ACTION_SNAPSHOT_UPDATED = "com.worldmargin.autospark.action.SNAPSHOT_UPDATED"
 

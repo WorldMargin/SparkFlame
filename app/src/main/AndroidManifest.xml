@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- 引导用户把本 App 加入电池优化白名单（普通权限，非危险级） -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Android 12+：setAlarmClock 需要精确闹钟权限，否则可能被 ROM 降级为模糊闹钟 -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
     <application
         android:description="@string/spark_description"
@@ -29,21 +31,29 @@
             </intent-filter>
         </receiver>
 
-        <!-- 定时自启：三层冗余（alarm + JobScheduler + 开机），零危险权限 -->
+        <!-- 定时自启（v2）：setAlarmClock 定点唤醒，provider fork 抖音进程，不启动 Activity -->
         <receiver
             android:name=".app.provider.AutoWakeScheduler$WakeReceiver"
             android:exported="false" />
+        <!-- 兜底：每15分钟只重排 alarm（不拉起抖音），开机自动恢复，防漏触发永久停摆 -->
         <service
-            android:name=".app.provider.AutoWakeScheduler$WakeJobService"
+            android:name=".app.provider.AutoWakeScheduler$AlarmKeepAliveJob"
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
-        <receiver
-            android:name=".app.provider.AutoWakeScheduler$BootReceiver"
-            android:exported="true">
+
+        <!-- 控制中心图标：下拉时借系统绑定唤醒，检查今天是否已续（未续则补一轮） -->
+        <service
+            android:name=".app.provider.WakeTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_spark"
+            android:label="@string/spark_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
-        </receiver>
+            <!-- 不用 ACTIVE_TILE：每次下拉控制中心才绑定 → onStartListening 每次都回调，
+                 这才符合"看到即触发一次检查"的设计。ACTIVE_TILE 只在首次绑定回调一次。 -->
+        </service>
 
         <!-- 续火花管理界面：桌面图标入口 + 抖音设置页注入入口（由抖音进程唤起，故需 exported） -->
         <activity

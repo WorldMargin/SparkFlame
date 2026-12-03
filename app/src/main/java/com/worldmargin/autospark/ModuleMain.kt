@@ -135,7 +135,7 @@ class ModuleMain : XposedModule() {
                         ModLog.i(line)
                         // 签名分阶段耗时在同步路径里只进 ModLog，这里一并写宿主简报（一次 IPC）
                         val gate = AuthGate.lastTiming
-                        HostTrace.add(context, if (gate.isNotBlank()) "$line（$gate）" else line)
+                        HostTrace.add(context, HostTrace.CAT_INJECT, if (gate.isNotBlank()) "$line（$gate）" else line)
                         coldStartAt = 0L
                     }
                 }

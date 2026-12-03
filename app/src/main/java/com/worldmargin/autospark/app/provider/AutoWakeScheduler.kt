@@ -19,136 +19,97 @@ import com.worldmargin.autospark.app.config.ConfigStore
 import java.util.Calendar
 
 /**
- * 定时自启（零 root / 零权限，多层冗余）：
+ * 定时自启（v2，2026-11-26 实测验证通过）：
  *
- * 单一 alarm 在 vivo 上会被电池策略冻结（实测）。这里用三层系统级触发互相兜底：
- *   1. [AlarmManager.setAndAllowWhileIdle] —— 每天定点，精确定时首选
- *   2. [JobScheduler] —— 系统级周期任务，OEM 受 CDD 约束不敢冻结，15 分钟检查一次
- *   3. 开机广播 + App 打开补跑 —— 覆盖重启/停止后的恢复
+ * 关键链路（缺一不可）：
+ *   1. [AlarmManager.setAlarmClock] 定点唤醒本模块的 [WakeReceiver]
+ *      —— setAndAllowWhileIdle 在 vivo 上会被冻结；setAlarmClock 是最高优先级闹钟，实测准点投递
+ *   2. WakeReceiver 用 contentResolver.getType 调抖音 exported provider，把抖音进程 fork 起来
+ *      —— provider 调用不受 BAL 限制；不再从外部 startActivity（会被静默丢弃）
+ *   3. fork 后发 [ConfigContract.ACTION_AUTO_WAKE_FIRE] 广播（带时间戳）给抖音进程的注入代码
+ *      —— 标记"本轮是 alarm 自启"，超 3 分钟视为残留丢弃
+ *   4. 注入代码 scheduleOnAppStart 跑一轮续火花（纯后台，不启动 Activity），
+ *      跑完若用户没在用抖音（无可见 Activity）则自杀进程省电，
+ *      保证下次 fork 出的是全新进程（注入 hook 必然重新跑）
  *
- * 任一层触发都调用 [fireWake]：调抖音 exported provider 拉起主进程，
- * LSPosed 注入后宿主的 scheduleOnAppStart() 会跑一轮续火花。
- *
- * 节流：JobScheduler 虽每 15 分钟被唤醒，但只有「过了设定时刻 + 今天没拉过」才真拉，
- * 一天最多一次，不打扰用户。
+ * 不启动任何 Activity —— 亮屏/息屏都能续，不打断用户刷抖音。
+ * 不"打开 app 补跑" —— 用户明确要求禁止。
  */
 object AutoWakeScheduler {
     const val ACTION_WAKE = "com.worldmargin.autospark.action.AUTO_WAKE"
-    const val ACTION_BOOT = "android.intent.action.BOOT_COMPLETED"
     private const val REQ_WAKE = 0xA17E
-    private const val JOB_ID = 0xA17F
-    private const val JOB_INTERVAL_MS = 15 * 60 * 1000L
-    private const val FLAG_FILE = "auto_wake_last_day"
+    private const val JOB_ID = 0xA180
+    /** 激进：15 分钟一次机会窗口；保守：2 小时一次（只兜底重排，低耗电）。 */
+    private const val JOB_INTERVAL_AGGRESSIVE = 15 * 60 * 1000L
+    private const val JOB_INTERVAL_CONSERVATIVE = 2 * 60 * 60 * 1000L
 
-    /**
-     * 抖音 exported provider 列表（主进程优先）。
-     *
-     * 原来只用 `content://com.ss.android.ugc.aweme.provider`（BigImageShareProvider），
-     * 它在 manifest 里是 exported=false —— adb shell 特权能穿透，但普通三方应用
-     * 调用可能被系统拒绝。这里换成一组 exported=true 的 provider 轮询，
-     * 任一调用成功即触发系统 fork 抖音主进程；全部失败才回退旧 URI。
-     *
-     * 判活由宿主心跳（hostAliveAt）负责，provider 只负责「捅一下」把进程拉起来。
-     */
+    /** 抖音 exported provider（主进程优先），调用即可 fork 抖音进程。 */
     private val DOUYIN_URIS =
         listOf(
-            "content://com.ss.android.ugc.aweme.depths.pre.load", // PreLoadMainProcessProvider：exported、主进程、无权限，本机实测存在
-            "content://com.ss.android.ugc.aweme.provider", // 旧 URI（BigImageShareProvider），exported=false，兜底
+            "content://com.ss.android.ugc.aweme.depths.pre.load",
+            "content://com.ss.android.ugc.aweme.provider",
         )
 
-    /** 按配置重排所有触发层；开关关闭时全部取消。 */
+    /** 按配置重排闹钟；开关关闭时取消。UI 的开关/时间选择器调用此方法。 */
     fun reschedule(context: Context) {
         val config = ConfigStore.load(context)
         if (!config.autoWakeEnabled) {
             cancel(context)
             return
         }
-        scheduleAlarm(context, config.autoWakeMinute)
-        scheduleJob(context)
+        // 保守：用用户设定的时刻；激进：固定 00:01 拉起，之后靠各种唤醒窗口重试。
+        val wakeMinute = if (config.autoWakeAggressive) 1 else config.autoWakeMinute
+        scheduleAlarm(context, wakeMinute)
+        scheduleJob(context, config.autoWakeAggressive)
     }
 
-    /** 立刻拉起抖音：依次尝试各 exported provider，任一调用不抛异常即视为成功。 */
-    private fun wakeDouyinNow(context: Context): Boolean {
-        var lastError: Throwable? = null
-        for (uri in DOUYIN_URIS) {
-            val result = runCatching { context.contentResolver.getType(Uri.parse(uri)) }
-            if (result.isSuccess) return true
-            lastError = result.exceptionOrNull()
-        }
-        // 本代码运行在模块 App 进程，ModLog 未 bind（只在抖音进程 bind），
-        // 这里用 android.util.Log 保证日志可见（tag 与宿主侧区分）
-        android.util.Log.w("SparkWake", "所有抖音 provider 均无法拉起进程：${lastError?.message}")
-        return false
+    /**
+     * 兜底 Job（每 15 分钟）：只重排 alarm，绝不 fork 抖音、不发自启标记。
+     * 作用有二：
+     *   1. alarm 因系统原因被清掉时，下个窗口自动重排，避免"一次漏触发=永久停摆"
+     *   2. setPersisted(true) → 开机后系统自动恢复 Job，进而重排 alarm（无需 BootReceiver）
+     * 用同一个 PendingIntent 重复 setAlarmClock 是覆盖，不会重复触发。
+     */
+    private fun scheduleJob(
+        context: Context,
+        aggressive: Boolean,
+    ) {
+        val js = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+        // 策略切换时周期会变：先取消旧 Job 再按新间隔重设
+        runCatching { js.cancel(JOB_ID) }
+        val interval = if (aggressive) JOB_INTERVAL_AGGRESSIVE else JOB_INTERVAL_CONSERVATIVE
+        val job =
+            JobInfo
+                .Builder(JOB_ID, ComponentName(context, AlarmKeepAliveJob::class.java))
+                .setPeriodic(interval)
+                .setPersisted(true)
+                .build()
+        runCatching { js.schedule(job) }
     }
-
-    /** 外部/手动补跑入口（不节流），带日志。 */
-    fun wakeDouyinNowLogged(context: Context, source: String = "手动补跑") {
-        val ok = wakeDouyinNow(context)
-        val alive = ConfigStore.load(context).hostAliveAt
-        WakeLog.addTrigger(context, source, ok, alive)
-    }
-
-    /** 实际触发逻辑：节流检查后拉抖音。供 alarm/job 共用。 */
-    private fun fireWake(context: Context, source: String) {
-        val config = ConfigStore.load(context)
-        if (!config.autoWakeEnabled) return
-        val now = Calendar.getInstance()
-        val currentMinute = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE)
-        // 只在过了设定时刻后才拉（alarm 准点触发时刚好满足；job 靠这个判断）
-        if (currentMinute < config.autoWakeMinute) return
-        val today = todayKey()
-        val lastDay = runCatching { java.io.File(context.filesDir, FLAG_FILE).readText().trim() }.getOrDefault("")
-        if (lastDay == today) return // 今天已拉过，节流
-        runCatching { java.io.File(context.filesDir, FLAG_FILE).writeText(today) }
-        val ok = wakeDouyinNow(context)
-        WakeLog.addTrigger(context, source, ok, config.hostAliveAt)
-    }
-
-    private fun todayKey(): String =
-        java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.getDefault()).format(java.util.Date())
 
     private fun scheduleAlarm(
         context: Context,
         minuteOfDay: Int,
     ) {
         val now = Calendar.getInstance()
-        val due = Calendar.getInstance().apply {
-            set(Calendar.HOUR_OF_DAY, minuteOfDay / 60)
-            set(Calendar.MINUTE, minuteOfDay % 60)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }
+        val due =
+            Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, minuteOfDay / 60)
+                set(Calendar.MINUTE, minuteOfDay % 60)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
         if (due.timeInMillis <= now.timeInMillis) due.add(Calendar.DAY_OF_YEAR, 1)
-        val pi = wakePendingIntent(context)
         val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, due.timeInMillis, pi)
-    }
-
-    /**
-     * JobScheduler 层：15 分钟周期的系统级任务。
-     * OEM 受 Android CDD 约束必须履行 JobScheduler 注册（否则联系人/日历同步也会坏），
-     * 因此比裸 alarm 更难被冻结。
-     */
-    private fun scheduleJob(context: Context) {
-        val js = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
-        val job =
-            JobInfo
-                .Builder(JOB_ID, ComponentName(context, WakeJobService::class.java))
-                .setPeriodic(JOB_INTERVAL_MS)
-                .setPersisted(true) // 重启后系统自动恢复 job
-                .build()
-        runCatching { js.schedule(job) }
-    }
-
-    private fun wakePendingIntent(context: Context): PendingIntent {
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
-        return PendingIntent.getBroadcast(
-            context,
-            REQ_WAKE,
-            Intent(context, WakeReceiver::class.java).setAction(ACTION_WAKE),
-            flags,
-        )
+        val showPi =
+            PendingIntent.getActivity(
+                context,
+                REQ_WAKE + 1,
+                Intent(context, com.worldmargin.autospark.app.ui.settings.SparkSettingsActivity::class.java),
+                flags(),
+            )
+        runCatching { am.setAlarmClock(AlarmManager.AlarmClockInfo(due.timeInMillis, showPi), wakePendingIntent(context)) }
+            .onFailure { android.util.Log.e("SparkWake", "setAlarmClock 失败", it) }
     }
 
     private fun cancel(context: Context) {
@@ -160,7 +121,62 @@ object AutoWakeScheduler {
         }
     }
 
-    /** alarm 到点：直接拉（alarm 已保证定点，不必再节流），重排下一次。 */
+    private fun flags(): Int =
+        PendingIntent.FLAG_UPDATE_CURRENT or
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+
+    private fun wakePendingIntent(context: Context): PendingIntent =
+        PendingIntent.getBroadcast(
+            context,
+            REQ_WAKE,
+            Intent(context, WakeReceiver::class.java).setAction(ACTION_WAKE),
+            flags(),
+        )
+
+    /**
+     * 真正干活：fork 抖音进程 + 发自启标记广播。
+     * 保守策略由 [WakeReceiver]（alarm）调用；激进策略由 [AlarmKeepAliveJob] 调用。
+     */
+    internal fun fireWake(
+        app: Context,
+        source: String,
+    ): Boolean {
+        // 保住唤醒窗口：短暂活跃期间申请 wake lock 防冻结。
+        runCatching {
+            val pm = app.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "sparkflame:autowake")
+                .apply { acquire(60_000L) }
+        }
+
+        // provider fork 抖音进程（不受 BAL 限制）。
+        var forked = false
+        for (uri in DOUYIN_URIS) {
+            if (runCatching { app.contentResolver.getType(Uri.parse(uri)) }.isSuccess) {
+                forked = true
+                break
+            }
+        }
+        // fork 后发带时间戳的自启标记广播（立即 + 延迟兜底），
+        // 注入代码据此判断"本轮是 alarm 自启"，跑完续火花才允许自杀省电。
+        fun sendFlag() {
+            runCatching {
+                app.sendBroadcast(
+                    Intent(ConfigContract.ACTION_AUTO_WAKE_FIRE)
+                        .setPackage("com.ss.android.ugc.aweme")
+                        .putExtra("at", System.currentTimeMillis()),
+                )
+            }
+        }
+        if (forked) {
+            sendFlag()
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ sendFlag() }, 600)
+        }
+        val config = ConfigStore.load(app)
+        WakeLog.addTrigger(app, source, forked, config.hostAliveAt)
+        return forked
+    }
+
+    /** alarm 到点：fork 抖音进程 + 发自启标记广播。 */
     class WakeReceiver : BroadcastReceiver() {
         override fun onReceive(
             context: Context?,
@@ -168,15 +184,42 @@ object AutoWakeScheduler {
         ) {
             if (context == null || intent?.action != ACTION_WAKE) return
             val app = context.applicationContext
-            if (ConfigStore.load(app).autoWakeEnabled) wakeDouyinNowLogged(app, "定时闹钟")
+            val config = ConfigStore.load(app)
+            if (!config.autoWakeEnabled) return
+            if (isRenewedToday(config)) {
+                WakeLog.addSkipped(app, "精确闹钟")
+            } else {
+                fireWake(app, "精确闹钟")
+            }
+            // 重排下一次（alarm + 兜底 Job）
             reschedule(app)
         }
     }
 
-    /** JobScheduler 周期触发：走节流逻辑，一天最多拉一次。 */
-    class WakeJobService : JobService() {
+    /**
+     * 兜底 Job（每 15 分钟）：
+     * - 保守策略：只重排 alarm，不触发拉起。
+     * - 激进策略：过了设定时刻且今天还没成功续火花时，借本次系统唤醒窗口 fork 一轮；
+     *   成功续上（sentDays 有今天）后自动停止重试，避免重复发送。
+     * 不重新 schedule 自己（避免 15 分钟周期被不断重置）。
+     */
+    class AlarmKeepAliveJob : JobService() {
         override fun onStartJob(params: JobParameters?): Boolean {
-            fireWake(applicationContext, "系统任务")
+            val app = applicationContext
+            val config = ConfigStore.load(app)
+            if (!config.autoWakeEnabled) {
+                jobFinished(params, false)
+                return false
+            }
+            val wakeMinute = if (config.autoWakeAggressive) 1 else config.autoWakeMinute
+            scheduleAlarm(app, wakeMinute)
+
+            if (isPastWakeTime(wakeMinute) && isRenewedToday(config)) {
+                // 过点且今天已续：记一条跳过（每天限一条，避免 15 分钟 Job 刷屏）
+                WakeLog.addSkippedOncePerDay(app, if (config.autoWakeAggressive) "Job·激进补续" else "Job·兜底")
+            } else if (config.autoWakeAggressive && isPastWakeTime(wakeMinute)) {
+                fireWake(app, "Job·激进补续")
+            }
             jobFinished(params, false)
             return false
         }
@@ -184,14 +227,16 @@ object AutoWakeScheduler {
         override fun onStopJob(params: JobParameters?): Boolean = false
     }
 
-    /** 开机后重排（普通权限 RECEIVE_BOOT_COMPLETED）。 */
-    class BootReceiver : BroadcastReceiver() {
-        override fun onReceive(
-            context: Context?,
-            intent: Intent?,
-        ) {
-            if (context == null || intent?.action != ACTION_BOOT) return
-            reschedule(context)
-        }
+    /** 当前时间是否已过设定时刻。 */
+    internal fun isPastWakeTime(minuteOfDay: Int): Boolean {
+        val now = Calendar.getInstance()
+        val nowMin = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE)
+        return nowMin >= minuteOfDay
+    }
+
+    /** 今天是否已有任意会话成功发送（sentDays 的值是 yyyy-MM-dd）。 */
+    internal fun isRenewedToday(config: com.worldmargin.autospark.app.config.SparkConfig): Boolean {
+        val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault()).format(java.util.Date())
+        return config.sentDays.values.any { it == today }
     }
 }

@@ -147,6 +147,13 @@ class SparkSettingsActivity : Activity() {
 
     /** 上一次渲染时的二级页面，用来决定转场方向。 */
     private var lastRenderedSub: String? = null
+    /** 上一次渲染的页面签名（tab|subPage），用于判断重绘是否同一页、能否恢复滚动位置。 */
+    private var lastPageSignature: String? = null
+    /** 自启日志筛选：来源 + 状态多选（空集=全部），跨重绘保持。 */
+    private val wakeFilterSources = mutableSetOf<String>()
+    private val wakeFilterStates = mutableSetOf<String>()
+    /** 宿主日志分类多选筛选（空集=全部），跨重绘保持。 */
+    private val hostFilterCats = mutableSetOf<String>()
 
     /** 正在等宿主回传手动发送结果（用于超时提示）。 */
     private var awaitingSendResult = false
@@ -194,6 +201,9 @@ class SparkSettingsActivity : Activity() {
 
     /** 「续火花」页的搜索关键字（重建页面后恢复用）。 */
     private var sparkQuery = ""
+    /** 当前续火花页的过滤目标（局部显隐用；筛选 chip 不再整页 render）。 */
+    private var sparkFilterables: List<Pair<View, List<Pair<View, String>>>> = emptyList()
+    private var sparkViewToId: Map<View, String> = emptyMap()
 
     /** 续火花页的标记筛选：标签可多选（并集），来源单选（null = 不筛；来源用 [SRC_NONE] 表示「未写文案」）。 */
     private val sparkTagFilter = linkedSetOf<String>()
@@ -221,8 +231,59 @@ class SparkSettingsActivity : Activity() {
 
     /** 会话行视图：勾选后给整行加底色，免得"选中了但看不出来"。 */
     private val rowViews = mutableMapOf<String, View>()
+    /** 长按拖拽多选状态：长按一行后手指滑过的行批量选中/取消。 */
+    private var dragSelecting = false
+    private var dragSelectValue = true
+    private val dragHandled = mutableSetOf<String>()
+    /** 框选区间：拖拽开始时的选中快照 + 锚点行 id；回划时区间外恢复快照。 */
+    private var dragOriginalSelection: Set<String> = emptySet()
+    private var dragAnchorId: String? = null
+    /** 多选模式：默认关闭（勾选框隐藏），长按会话行后才显示。 */
+    private var multiSelectMode = false
+    private val dragLongPress = android.os.Handler(android.os.Looper.getMainLooper())
+    private var dragStartX = 0f
+    private var dragStartY = 0f
+    private var dragMoved = false
+    /** 拖拽到屏幕边缘时自动滚动列表（长列表无需放开重按）。 */
+    private var dragAutoScrollDir = 0
+    private var dragLastX = 0f
+    private var dragLastY = 0f
+    private val dragAutoScrollHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val dragAutoScrollRunnable =
+        object : Runnable {
+            override fun run() {
+                if (!dragSelecting || dragAutoScrollDir == 0) return
+                val sv = pageHost.getChildAt(0) as? android.widget.ScrollView ?: return
+                sv.scrollBy(0, dragAutoScrollDir * dp(10))
+                // 滚动后手指位置不变，但下方行进入了手指 Y → 继续选中
+                dragApplyAt(dragLastX, dragLastY)
+                dragAutoScrollHandler.postDelayed(this, 16L)
+            }
+        }
+
+    /** 根据手指 Y 决定自动滚动方向（顶部=-1，底部=+1，中间=0）。 */
+    private fun updateDragAutoScroll(y: Float) {
+        val edge = dp(90)
+        val h = resources.displayMetrics.heightPixels
+        val dir =
+            when {
+                y < edge -> -1
+                y > h - edge -> 1
+                else -> 0
+            }
+        if (dir == dragAutoScrollDir) return
+        dragAutoScrollDir = dir
+        dragAutoScrollHandler.removeCallbacks(dragAutoScrollRunnable)
+        if (dir != 0) dragAutoScrollHandler.postDelayed(dragAutoScrollRunnable, 16L)
+    }
+
+    private fun stopDragAutoScroll() {
+        dragAutoScrollDir = 0
+        dragAutoScrollHandler.removeCallbacks(dragAutoScrollRunnable)
+    }
 
     private var selectionBar: View? = null
+    private var selectionBarOverlay: android.widget.FrameLayout? = null
     private var selectionCount: TextView? = null
 
     /** 勾选行的底色（淡蓝，和卡片底色区分得开又不刺眼）。 */
@@ -279,29 +340,35 @@ class SparkSettingsActivity : Activity() {
         pageHost = column()
         navHost = column()
         headerHost = column()
+        // pageFrame 用 FrameLayout 包住 pageHost：多选工具栏作为 overlay 悬浮在内容底部，
+        // 不随 ScrollView 滚动（pageHost 里是 render() 挂的 scroll）。
+        val pageFrame =
+            android.widget.FrameLayout(this).apply {
+                addView(
+                    pageHost,
+                    android.widget.FrameLayout.LayoutParams(
+                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+            }
+        selectionBarOverlay = pageFrame
         val root =
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(COLOR_BG)
                 addView(headerHost)
                 addView(divider())
-                addView(pageHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0).apply { weight = 1f })
+                addView(pageFrame, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0).apply { weight = 1f })
                 addView(divider())
                 addView(navHost)
             }
         root.padSystemBars()
         setContentView(root)
         installGuideBubble()
-        // 定时自启：按配置重排闹钟；冷启动补跑一次（划掉期间漏的那天，打开即补）
+        // 定时自启：按配置重排闹钟（不再"打开补跑"——用户划掉后打开不应触发拉起）
         com.worldmargin.autospark.app.provider.AutoWakeScheduler.reschedule(this)
-        runCatching {
-            com.worldmargin.autospark.app.provider.WakeLog.reconcile(this)
-            val cfg = ConfigStore.load(this)
-            val last = ConfigClient.read(this)?.hostAliveAt ?: 0L
-            if (cfg.autoWakeEnabled && System.currentTimeMillis() - last > 10 * 60 * 1000L) {
-                com.worldmargin.autospark.app.provider.AutoWakeScheduler.wakeDouyinNowLogged(this, "打开补跑")
-            }
-        }
+        runCatching { com.worldmargin.autospark.app.provider.WakeLog.reconcile(this) }
     }
 
     override fun onResume() {
@@ -691,6 +758,13 @@ class SparkSettingsActivity : Activity() {
 
     private fun render() {
         val config = ConfigStore.load(this)
+        // 记录旧页面的滚动位置，重建后恢复——避免按钮点击触发重绘时页面跳回顶部。
+        // 只有同一个页面重绘才恢复；切换 tab/二级页时从顶部开始。
+        val pageSignature = "$tab|$subPage"
+        val restoreScroll = pageSignature == lastPageSignature
+        val savedScrollY =
+            if (restoreScroll) (pageHost.getChildAt(0) as? android.widget.ScrollView)?.scrollY ?: 0 else 0
+        lastPageSignature = pageSignature
         // 页面重建时先停掉旧控件的呼吸动画（新页面会按需重新开始）
         stopGuideBreathing()
         // 页面重建时关掉浮层，避免它停在旧内容上
@@ -738,13 +812,53 @@ class SparkSettingsActivity : Activity() {
                     else -> buildSettingsPage(config)
                 }
             }
-        pageHost.addView(page, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0).apply { weight = 1f })
+        // 统一包裹滚动容器：二级页（运行设置/日志等）内容可能超出屏幕，
+        // 没有 ScrollView 时下面的元素会被挤出且无法滑动查看。
+        val scrollable = scroll().apply { addView(page) }
+        pageHost.addView(scrollable, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0).apply { weight = 1f })
         when {
             enteringFromSub -> page.enterFromRight()
             leavingSub -> page.enterFromLeft()
             else -> page.enterFromRight()
         }
         refreshGuideBubble(config)
+        // 同页面重绘后恢复滚动位置（按钮点击改配置会走到这里）
+        if (restoreScroll && savedScrollY > 0) {
+            scrollable.post { (scrollable as? android.widget.ScrollView)?.scrollTo(0, savedScrollY) }
+        }
+    }
+
+    /**
+     * 局部重建当前二级页内容（只换 pageHost 里的 scroll 内容，不动 header/nav）。
+     * 日志筛选 / 清空这类只影响内容的操作走这里，避免整页 render 导致的闪动与滚动跳动。
+     */
+    private fun refreshSubPage() {
+        val sub = subPage ?: return
+        val scrollable = pageHost.getChildAt(0) as? android.widget.ScrollView ?: return
+        val scrollY = scrollable.scrollY
+        scrollable.removeAllViews()
+        scrollable.addView(buildSubPage(ConfigStore.load(this), sub))
+        scrollable.post { scrollable.scrollTo(0, scrollY) }
+    }
+
+    /**
+     * 局部重建当前主 tab（只换 pageHost 里的 scroll 内容，不动 header/nav）。
+     * 续火花页「已选目标/未选目标」分段切换走这里，避免整页 render 闪动。
+     */
+    private fun refreshCurrentTab() {
+        val scrollable = pageHost.getChildAt(0) as? android.widget.ScrollView ?: return
+        val scrollY = scrollable.scrollY
+        scrollable.removeAllViews()
+        val page =
+            when (tab) {
+                TAB_SPARK -> buildSparkPage(ConfigStore.load(this))
+                TAB_TEMPLATE -> buildTemplatesPage(ConfigStore.load(this))
+                TAB_TAG -> buildTagPage(ConfigStore.load(this))
+                TAB_FUNCTIONS -> buildFunctionsPage(ConfigStore.load(this))
+                else -> buildSettingsPage(ConfigStore.load(this))
+            }
+        scrollable.addView(page)
+        scrollable.post { scrollable.scrollTo(0, scrollY) }
     }
 
     private fun openSubPage(key: String) {
@@ -763,10 +877,6 @@ class SparkSettingsActivity : Activity() {
         val body =
             column().apply {
                 setPadding(dp(16), dp(8), dp(16), dp(24))
-                addView(
-                    text("两块日志分开记录：状态日志看抖音进程里模块做了什么，自启日志看定时任务有没有成功拉起抖音。", 12f, COLOR_DIM)
-                        .apply { setPadding(0, 0, 0, dp(12)) },
-                )
             }
         val wakeEntries = com.worldmargin.autospark.app.provider.WakeLog.read(this)
         val wakeSummary =
@@ -778,12 +888,12 @@ class SparkSettingsActivity : Activity() {
                 "${last.timeText} · $state"
             }
         body.addView(
-            logJumpCard(UiKit.Icons.SERVER, "状态日志", hostSummary(config), "抖音进程运行简报、续火花结果、失败原因") {
+            logJumpCard(UiKit.Icons.SERVER, "状态日志", hostSummary(config), "抖音进程：注入 / IM / 快照 / 异常") {
                 openSubPage(SUB_HOST)
             },
         )
         body.addView(
-            logJumpCard(UiKit.Icons.CHECKLIST, "自启日志", wakeSummary, "定时触发、是否拉起抖音、存活时长（保留 2 天）") {
+            logJumpCard(UiKit.Icons.CHECKLIST, "自启日志", wakeSummary, "定时触发、拉起结果、存活时长") {
                 openSubPage(SUB_WAKE)
             },
         )
@@ -887,34 +997,104 @@ class SparkSettingsActivity : Activity() {
             }
 
             SUB_HOST -> {
-                // 独立日志页：纯文本逐行铺满，不用卡片包裹
+                // 结构化 JSON 日志：每条一个小卡片；分类多选筛选（空集=全部）。
+                val ht = com.worldmargin.autospark.host.bridge.HostTrace
+                val all = ht.read(this@SparkSettingsActivity)
+                val cats = listOf(ht.CAT_INJECT, ht.CAT_AUTH, ht.CAT_IM, ht.CAT_SNAPSHOT, ht.CAT_RESOURCE, ht.CAT_RUN, ht.CAT_ERROR, ht.CAT_OTHER)
+
+                // 多选分类 chips：点选切换，可多选；全不选 = 全部
+                body.addView(hostFilterChipsRow(cats, hostFilterCats, { hostFilterCats.clear(); hostFilterCats.addAll(it); refreshSubPage() }))
+
+                val entries = all.filter { hostFilterCats.isEmpty() || it.cat in hostFilterCats }
                 body.addView(
-                    text(
-                        config.hostNote.ifBlank {
-                            "宿主还没上报过：模块可能没注入抖音，或抖音本次启动后还没到扫描时间。"
-                        },
-                        13f,
-                        COLOR_TEXT,
-                    ),
+                    row().apply {
+                        setPadding(0, 0, 0, dp(6))
+                        addView(text("宿主状态 · ${entries.size} 条", 13f, COLOR_TEXT, bold = true))
+                        addView(clearButton("清空宿主状态？", "只清空日志，不影响任何功能。") {
+                            ht.clear(this@SparkSettingsActivity)
+                            refreshSubPage()
+                        })
+                    },
                 )
+                if (entries.isEmpty()) {
+                    body.addView(
+                        text(
+                            if (all.isEmpty()) "宿主还没上报过：模块可能没注入抖音，或抖音本次启动后还没开始扫描。"
+                            else "当前筛选下没有记录，换个分类试试。",
+                            13f,
+                            COLOR_DIM,
+                        ).apply { setPadding(0, dp(12), 0, 0) },
+                    )
+                } else {
+                    entries.forEach { e ->
+                        body.addView(
+                            card().apply {
+                                setPadding(dp(16), dp(12), dp(16), dp(12))
+                                addView(
+                                    row().apply {
+                                        addView(text(e.timeText, 11f, COLOR_DIM))
+                                        addView(
+                                            text(e.cat, 11f, COLOR_ACCENT, bold = true).apply {
+                                                setPadding(dp(8), 0, 0, 0)
+                                            },
+                                        )
+                                        addView(
+                                            text("第${e.round}轮", 10f, COLOR_DIM).apply {
+                                                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                                                gravity = android.view.Gravity.END
+                                            },
+                                        )
+                                    },
+                                )
+                                addView(text(e.text, 12f, COLOR_TEXT).apply { setPadding(0, dp(4), 0, 0) })
+                            }.apply { (layoutParams as? LinearLayout.LayoutParams)?.bottomMargin = dp(7) },
+                        )
+                    }
+                }
             }
 
             SUB_WAKE -> {
                 com.worldmargin.autospark.app.provider.WakeLog.reconcile(this@SparkSettingsActivity)
-                val entries = com.worldmargin.autospark.app.provider.WakeLog.read(this@SparkSettingsActivity)
+                val allEntries = com.worldmargin.autospark.app.provider.WakeLog.read(this@SparkSettingsActivity)
+                val sources = listOf("精确闹钟", "Job·激进补续", "控制中心")
+                val states = listOf("已响应", "未响应", "待观察", "已跳过")
+
+                // 多选筛选 chips：可多选并集；全不选 = 全部
+                body.addView(hostFilterChipsRow(sources, wakeFilterSources, { wakeFilterSources.clear(); wakeFilterSources.addAll(it); refreshSubPage() }, "按来源"))
+                body.addView(hostFilterChipsRow(states, wakeFilterStates, { wakeFilterStates.clear(); wakeFilterStates.addAll(it); refreshSubPage() }, "按状态"))
+
+                val entries =
+                    allEntries.filter { e ->
+                        (wakeFilterSources.isEmpty() || e.source in wakeFilterSources) &&
+                            (wakeFilterStates.isEmpty() || e.resultText in wakeFilterStates)
+                    }
+                body.addView(
+                    row().apply {
+                        setPadding(0, 0, 0, dp(6))
+                        addView(text("自启日志 · ${entries.size} 条", 13f, COLOR_TEXT, bold = true))
+                        addView(clearButton("清空自启日志？", "只清空记录，不影响定时任务。") {
+                            com.worldmargin.autospark.app.provider.WakeLog.clear(this@SparkSettingsActivity)
+                            refreshSubPage()
+                        })
+                    },
+                )
                 if (entries.isEmpty()) {
                     body.addView(
                         text(
-                            "还没有自启记录。开启「定时自启」后，到点触发或打开补跑会记在这里；记录保留 2 天，自动清理。",
+                            if (allEntries.isEmpty()) "还没有自启记录。开启后每次拉起会记在这里，记录保留 2 天。"
+                            else "当前筛选下没有记录，换个条件试试。",
                             13f,
                             COLOR_DIM,
-                        ).apply { setPadding(0, dp(16), 0, 0) },
+                        ).apply { setPadding(0, dp(12), 0, 0) },
                     )
                 } else {
-                    // 独立日志页：不折叠，逐条铺满，条间细分隔线
-                    entries.forEachIndexed { index, entry ->
-                        if (index > 0) body.addView(divider().apply { setPadding(0, dp(6), 0, dp(6)) })
-                        body.addView(wakeLogRow(entry))
+                    entries.forEach { entry ->
+                        body.addView(
+                            card().apply {
+                                setPadding(dp(16), dp(12), dp(16), dp(12))
+                                addView(wakeLogRow(entry))
+                            }.apply { (layoutParams as? LinearLayout.LayoutParams)?.bottomMargin = dp(7) },
+                        )
                     }
                 }
             }
@@ -1079,24 +1259,98 @@ class SparkSettingsActivity : Activity() {
         }
 
     /** 自启日志的一行：第一行时间+来源+响应，第二行响应耗时+存活时长。 */
+    /** 日志页通用的「清空」按钮（靠右）。 */
+    private fun clearButton(
+        title: String,
+        message: String,
+        onConfirm: () -> Unit,
+    ): View =
+        text("清空", 12f, COLOR_ACCENT).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            gravity = android.view.Gravity.END
+            isClickable = true
+            setOnClickListener {
+                AlertDialog.Builder(this@SparkSettingsActivity)
+                    .setTitle(title)
+                    .setMessage(message)
+                    .setPositiveButton("清空") { _, _ -> onConfirm() }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
+
+    /** 多选筛选 chips 行：点选切换；选中集合为空表示「全部」。 */
+    private fun hostFilterChipsRow(
+        options: List<String>,
+        selected: MutableSet<String>,
+        onChanged: (Set<String>) -> Unit,
+        title: String = "分类筛选",
+    ): View =
+        column().apply {
+            setPadding(0, 0, 0, dp(8))
+            addView(
+                row().apply {
+                    addView(text(title, 11f, COLOR_DIM))
+                    addView(
+                        text(if (selected.isEmpty()) "全部" else "已选 ${selected.size}", 11f, COLOR_DIM).apply {
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                            gravity = android.view.Gravity.END
+                        },
+                    )
+                },
+            )
+            // 两行排布，每行 4 个 chip
+            options.chunked(4).forEach { chunk ->
+                addView(
+                    row().apply {
+                        setPadding(0, dp(6), 0, 0)
+                        chunk.forEach { opt ->
+                            addView(
+                                text(opt, 11f, COLOR_DIM).apply {
+                                    background = rounded(if (opt in selected) COLOR_ACCENT else 0xFFE8E8EC.toInt(), 12)
+                                    setTextColor(if (opt in selected) 0xFFFFFFFF.toInt() else COLOR_DIM)
+                                    setPadding(dp(10), dp(5), dp(10), dp(5))
+                                    layoutParams =
+                                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                            marginEnd = dp(6)
+                                        }
+                                    isClickable = true
+                                    setOnClickListener {
+                                        val next = selected.toMutableSet()
+                                        if (opt in next) next.remove(opt) else next.add(opt)
+                                        onChanged(next)
+                                    }
+                                },
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
     private fun wakeLogRow(entry: com.worldmargin.autospark.app.provider.WakeLog.Entry): View =
         column().apply {
             val color =
-                when (entry.responded) {
+                if (entry.skipped) COLOR_DIM
+                else when (entry.responded) {
                     true -> COLOR_TEXT
                     false -> COLOR_WARN
                     null -> COLOR_DIM
                 }
             addView(
-                text("${entry.timeText}  ·  ${entry.source}  ·  ${entry.respondedText}", 13f, color, bold = true),
+                text("${entry.timeText}  ·  ${entry.source}  ·  ${entry.resultText}", 13f, color, bold = true),
             )
             val detail =
-                buildString {
-                    append(if (entry.launched) "已发出拉起" else "拉起调用失败")
-                    append("  ·  存活 ")
-                    append(entry.aliveText)
-                    if (entry.responseMs != null) {
-                        append("  ·  ${entry.responseMs}ms 内响应")
+                if (entry.skipped) {
+                    "今天已续，主动跳过拉起"
+                } else {
+                    buildString {
+                        append(if (entry.launched) "已发出拉起" else "拉起调用失败")
+                        append("  ·  存活 ")
+                        append(entry.aliveText)
+                        if (entry.responseMs != null) {
+                            append("  ·  ${entry.responseMs}ms 内响应")
+                        }
                     }
                 }
             addView(text(detail, 12f, COLOR_DIM).apply { setPadding(0, dp(2), 0, 0) })
@@ -1149,6 +1403,82 @@ class SparkSettingsActivity : Activity() {
             setOnClickListener { onClick() }
         }
 
+    /** 定时自启策略卡片：保守（定时）/ 激进（00:01 + 窗口重试），说明放问号 tooltip。 */
+    private fun strategyCard(): View {
+        val cfg = ConfigStore.load(this)
+        val explain =
+            "由于部分厂商的激进策略，在用户睡眠时以及设备深度 Doze 时，即使是精确闹钟也可能被延迟" +
+                "较长时间（可能长达数小时），因此仅能尽力确保无人值守时每日触发一次，触发延迟由系统决定。\n\n" +
+                "保守：在设定时刻拉起一次，该时间之前不会自动拉起（更省电）。\n" +
+                "激进：每天 00:01 起，借各种系统唤醒窗口尽力拉起，直到当天成功续火花为止（更费电）。"
+        return card().apply {
+            addView(
+                column().apply {
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    addView(
+                        row().apply {
+                            addView(text("触发策略", 14f, COLOR_TEXT, bold = true))
+                            addView(
+                                TextView(this@SparkSettingsActivity).apply {
+                                    text = "?"
+                                    textSize = 10f
+                                    gravity = Gravity.CENTER
+                                    setTextColor(COLOR_DIM)
+                                    background = android.graphics.drawable.GradientDrawable().apply {
+                                        shape = android.graphics.drawable.GradientDrawable.OVAL
+                                        setColor(0xFFE8E8EC.toInt())
+                                    }
+                                    layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
+                                        marginStart = dp(6)
+                                        gravity = Gravity.CENTER_VERTICAL
+                                    }
+                                    tooltipText = explain
+                                    setOnClickListener {
+                                        AlertDialog.Builder(this@SparkSettingsActivity)
+                                            .setTitle("触发策略说明")
+                                            .setMessage(explain)
+                                            .setPositiveButton("知道了", null)
+                                            .show()
+                                    }
+                                },
+                            )
+                        },
+                    )
+                    addView(
+                        row().apply {
+                            setPadding(0, dp(10), 0, 0)
+                            addView(
+                                guideButton("保守", primary = !cfg.autoWakeAggressive) {
+                                    if (cfg.autoWakeAggressive) {
+                                        ConfigStore.update(this@SparkSettingsActivity) { it.copy(autoWakeAggressive = false) }
+                                        com.worldmargin.autospark.app.provider.AutoWakeScheduler.reschedule(this@SparkSettingsActivity)
+                                        render()
+                                    }
+                                }.apply {
+                                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                                },
+                            )
+                            addView(
+                                guideButton("激进", primary = cfg.autoWakeAggressive) {
+                                    if (!cfg.autoWakeAggressive) {
+                                        ConfigStore.update(this@SparkSettingsActivity) { it.copy(autoWakeAggressive = true) }
+                                        com.worldmargin.autospark.app.provider.AutoWakeScheduler.reschedule(this@SparkSettingsActivity)
+                                        render()
+                                    }
+                                }.apply {
+                                    layoutParams =
+                                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                            marginStart = dp(10)
+                                        }
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+    }
+
     /** OEM 后台保活引导卡片：品牌 / 电池状态 + 两个跳转按钮 + 手动路径兜底。 */
     private fun oemGuideCard(): View {
         val guide = com.worldmargin.autospark.app.provider.OemBatteryGuide
@@ -1157,7 +1487,44 @@ class SparkSettingsActivity : Activity() {
             addView(
                 column().apply {
                     setPadding(dp(14), dp(12), dp(14), dp(12))
-                    addView(text("后台运行设置", 14f, COLOR_TEXT, bold = true))
+                    addView(
+                        row().apply {
+                            addView(text("后台运行设置", 14f, COLOR_TEXT, bold = true))
+                            addView(
+                                TextView(this@SparkSettingsActivity).apply {
+                                    text = "?"
+                                    textSize = 10f
+                                    gravity = Gravity.CENTER
+                                    setTextColor(COLOR_DIM)
+                                    background = android.graphics.drawable.GradientDrawable().apply {
+                                        shape = android.graphics.drawable.GradientDrawable.OVAL
+                                        setColor(0xFFE8E8EC.toInt())
+                                    }
+                                    layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
+                                        marginStart = dp(6)
+                                        gravity = Gravity.CENTER_VERTICAL
+                                    }
+                                    tooltipText = "三项后台权限需分别设置"
+                                    setOnClickListener {
+                                        AlertDialog
+                                            .Builder(this@SparkSettingsActivity)
+                                            .setTitle("后台运行设置说明")
+                                            .setMessage(
+                                                "厂商电池优化（如 vivo 的「后台高耗电」）与原生电池优化（Doze 豁免）是" +
+                                                    "两套独立开关，互不覆盖，必须分别设置。\n\n" +
+                                                    "① 自启动：允许 alarm 唤醒本模块进程。\n" +
+                                                    "② 厂商电池优化：在厂商的后台耗电管理里把本 App 设为「允许后台高耗电 / 不受限制」。\n" +
+                                                    "③ 原生电池优化：在系统弹窗里把本 App 设为「不优化」（豁免 Doze 冻结）。\n\n" +
+                                                    "注意：厂商那一项的状态无法由程序读取，需你手动确认；" +
+                                                    "定时能否触发，以「自启日志」里有没有记录为准。",
+                                            )
+                                            .setPositiveButton("知道了", null)
+                                            .show()
+                                    }
+                                },
+                            )
+                        },
+                    )
                     addView(
                         row().apply {
                             setPadding(0, dp(8), 0, 0)
@@ -1173,10 +1540,10 @@ class SparkSettingsActivity : Activity() {
                     addView(
                         row().apply {
                             setPadding(0, dp(4), 0, 0)
-                            addView(text("电池优化", 12f, COLOR_DIM))
+                            addView(text("原生电池优化", 12f, COLOR_DIM))
                             addView(
                                 text(
-                                    if (ignored) "已加入白名单 ✓" else "未优化（定时可能被冻结）",
+                                    if (ignored) "已豁免 ✓" else "未豁免（Doze 会冻结）",
                                     12f,
                                     if (ignored) COLOR_ACCENT else COLOR_DIM,
                                 ).apply {
@@ -1188,26 +1555,43 @@ class SparkSettingsActivity : Activity() {
                     )
                     addView(
                         row().apply {
-                            setPadding(0, dp(14), 0, dp(2))
+                            setPadding(0, dp(12), 0, dp(2))
                             addView(
-                                guideButton("开启自启动", primary = true) {
+                                guideButton("① 开启自启动", primary = true) {
                                     guide.openAutoStartSettings(this@SparkSettingsActivity)
                                 }.apply {
                                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                                 },
                             )
                             addView(
-                                guideButton(
-                                    if (ignored) "电池已不优化 ✓" else "设为电池不优化",
-                                    primary = !ignored,
-                                    enabled = !ignored,
-                                ) {
-                                    guide.requestIgnoreBatteryOptimizations(this@SparkSettingsActivity)
+                                guideButton("② 厂商电池优化", primary = false) {
+                                    guide.openVendorBatterySettings(this@SparkSettingsActivity)
                                 }.apply {
                                     layoutParams =
                                         LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                                             marginStart = dp(10)
                                         }
+                                },
+                            )
+                        },
+                    )
+                    addView(
+                        row().apply {
+                            setPadding(0, dp(8), 0, dp(2))
+                            addView(
+                                guideButton(
+                                    if (ignored) "③ 原生电池优化 ✓" else "③ 原生电池优化",
+                                    primary = !ignored,
+                                    enabled = !ignored,
+                                ) {
+                                    guide.requestIgnoreBatteryOptimizations(this@SparkSettingsActivity)
+                                }.apply {
+                                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                                },
+                            )
+                            addView(
+                                View(this@SparkSettingsActivity).apply {
+                                    layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
                                 },
                             )
                         },
@@ -1778,6 +2162,9 @@ class SparkSettingsActivity : Activity() {
         val page = column().apply { setPadding(dp(16), 0, dp(16), dp(8)) }
         rowChecks.clear()
         rowViews.clear()
+        selectionBarOverlay?.let { overlay ->
+            selectionBar?.let { overlay.removeView(it) }
+        }
         selectionBar = null
         selectionCount = null
         sendLabel = null
@@ -1788,7 +2175,7 @@ class SparkSettingsActivity : Activity() {
                 if (index != sparkPage) {
                     sparkPage = index
                     selected.clear()
-                    render()
+                    refreshCurrentTab()
                 }
             },
         )
@@ -1830,8 +2217,7 @@ class SparkSettingsActivity : Activity() {
         } else {
             list.addView(
                 text(
-                    "快照 " + SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(conversations.maxOf { it.updatedAt })) +
-                        "　长按整行或勾选可多选",
+                    "快照 " + SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(conversations.maxOf { it.updatedAt })),
                     12f,
                     COLOR_DIM,
                 ),
@@ -1880,6 +2266,8 @@ class SparkSettingsActivity : Activity() {
                 filterables += singlesCard to singleRows.map { (snap, view) -> view to searchTextOf(snap) }
                 filterables += groupsCard to groupRows.map { (snap, view) -> view to searchTextOf(snap) }
                 val viewToId = rowViews.entries.associate { (id, view) -> view to id }
+                sparkFilterables = filterables
+                sparkViewToId = viewToId
                 list.addView(searchRow("搜索昵称 / 备注", sparkQuery) { query ->
                     sparkQuery = query
                     markGuideSearched(query)
@@ -1930,7 +2318,19 @@ class SparkSettingsActivity : Activity() {
         }
         if (hidden.isNotEmpty()) list.addView(buildHiddenSection(config, hidden))
         page.addView(scroll().apply { addView(list) })
-        page.addView(buildSelectionBar())
+        // 工具栏悬浮在内容底部，不随 scroll 滚动
+        selectionBarOverlay?.addView(
+            buildSelectionBar().apply {
+                layoutParams =
+                    android.widget.FrameLayout.LayoutParams(
+                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        gravity = android.view.Gravity.BOTTOM
+                        setMargins(dp(16), 0, dp(16), dp(8))
+                    }
+            },
+        )
         applySelection()
         return page
     }
@@ -2087,7 +2487,7 @@ class SparkSettingsActivity : Activity() {
             addView(
                 filterChip("全部", sparkTagFilter.isEmpty()) {
                     sparkTagFilter.clear()
-                    render()
+                    refreshCurrentTab()
                 },
             )
             config.tags.forEach { tag ->
@@ -2096,7 +2496,7 @@ class SparkSettingsActivity : Activity() {
                     filterChip(tag.name, active, if (active) null else SparkConfig.tagColor(tag.color)) {
                         // 可多选：再点一次取消这一个，其余保留
                         if (active) sparkTagFilter.remove(tag.id) else sparkTagFilter.add(tag.id)
-                        render()
+                        refreshCurrentTab()
                     },
                 )
             }
@@ -2110,7 +2510,7 @@ class SparkSettingsActivity : Activity() {
             addView(
                 filterChip("全部", sparkSourceFilter == null) {
                     sparkSourceFilter = null
-                    render()
+                    refreshCurrentTab()
                 },
             )
             sources.forEach { key ->
@@ -2119,7 +2519,7 @@ class SparkSettingsActivity : Activity() {
                 addView(
                     filterChip(config.inheritLabel(key), active) {
                         sparkSourceFilter = if (active) null else value
-                        render()
+                        refreshCurrentTab()
                     },
                 )
             }
@@ -2172,12 +2572,10 @@ class SparkSettingsActivity : Activity() {
     /** 多选后的操作条（没有勾选时隐藏）：计数 + 取消、批量移动。 */
     private fun buildSelectionBar(): View =
         column().apply {
-            background = rounded(COLOR_CARD, 10)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            layoutParams =
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(8)
-                }
+            // 悬浮工具栏：用比卡片更深的底色 + 阴影，避免与页面/卡片融为一体
+            background = rounded(0xFFE4E8F0.toInt(), 12)
+            elevation = dp(6).toFloat()
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             val count = text("已选 ${selected.size} 个", 13f, COLOR_TEXT, bold = true)
             addView(
                 row().apply {
@@ -2188,6 +2586,7 @@ class SparkSettingsActivity : Activity() {
                             isClickable = true
                             setOnClickListener {
                                 selected.clear()
+                                multiSelectMode = false
                                 applySelection()
                             }
                         },
@@ -2211,14 +2610,59 @@ class SparkSettingsActivity : Activity() {
         }
 
     /** 按当前勾选状态刷新行内勾选框与操作条（不重建列表，保持滚动位置）。 */
+    /** 手指屏幕坐标命中的会话行 id（只认可见行）。 */
+    private fun rowIdAt(
+        x: Float,
+        y: Float,
+    ): String? =
+        rowViews.entries
+            .firstOrNull { (_, v) ->
+                if (v.visibility != View.VISIBLE) return@firstOrNull false
+                val loc = IntArray(2)
+                v.getLocationOnScreen(loc)
+                y >= loc[1] && y <= loc[1] + v.height
+            }?.key
+
+    /** 拖拽划过某行：批量应用起始行的选中状态（滑过即全选 / 全取消）。 */
+    /**
+     * 框选：把【锚点行 ↔ 手指所在行】之间的所有可见行设为 dragSelectValue，
+     * 区间外的行恢复拖拽开始时的快照——这样往回划会自动取消越界行的选中。
+     */
+    private fun dragApplyAt(
+        x: Float,
+        y: Float,
+    ) {
+        val currentId = rowIdAt(x, y) ?: return
+        val anchorId = dragAnchorId ?: return
+        // 可见行按界面顺序（rowViews 是 LinkedHashMap，保持添加顺序）
+        val visibleIds = rowViews.entries.filter { it.value.visibility == View.VISIBLE }.map { it.key }
+        val a = visibleIds.indexOf(anchorId)
+        val c = visibleIds.indexOf(currentId)
+        if (a < 0 || c < 0) return
+        val from = minOf(a, c)
+        val to = maxOf(a, c)
+        val inRange = visibleIds.subList(from, to + 1).toSet()
+
+        // 先恢复所有行到拖拽前状态，再把区间内统一应用
+        selected.clear()
+        selected.addAll(dragOriginalSelection)
+        inRange.forEach { id ->
+            if (dragSelectValue) selected += id else selected -= id
+        }
+        dragHandled += currentId
+        applySelection()
+    }
+
     private fun applySelection() {
         rowChecks.forEach { (id, box) ->
             val checked = id in selected
             if (box.isChecked != checked) box.isChecked = checked
+            // 勾选框只在多选模式显示；默认界面更干净
+            box.visibility = if (multiSelectMode) View.VISIBLE else View.GONE
         }
         rowViews.forEach { (id, view) -> view.setBackgroundColor(if (id in selected) COLOR_SELECTED else 0x00000000) }
         selectionCount?.text = "已选 ${selected.size} 个"
-        selectionBar?.visibility = if (selected.isEmpty()) View.GONE else View.VISIBLE
+        selectionBar?.visibility = if (!multiSelectMode || selected.isEmpty()) View.GONE else View.VISIBLE
         sendLabel?.text = sendText()
     }
 
@@ -2293,6 +2737,10 @@ class SparkSettingsActivity : Activity() {
             val box =
                 CheckBox(this@SparkSettingsActivity).apply {
                     isChecked = id in selected
+                    // 禁用自身点击：否则它消费 DOWN，长按勾选框区域无法触发拖拽多选。
+                    // 勾选由父行的 touch listener 在短按时手动 toggle（见下方 UP 分支）。
+                    isClickable = false
+                    isFocusable = false
                     setOnCheckedChangeListener { _, checked ->
                         if (checked) selected += id else selected -= id
                         applySelection()
@@ -2333,7 +2781,7 @@ class SparkSettingsActivity : Activity() {
                             isClickable = true
                             setOnClickListener {
                                 sparkSourceFilter = config.inheritKey(id) ?: SRC_NONE
-                                render()
+                                refreshCurrentTab()
                             }
                         },
                     )
@@ -2353,7 +2801,7 @@ class SparkSettingsActivity : Activity() {
                                                 } else {
                                                     sparkTagFilter.add(tag.id)
                                                 }
-                                                render()
+                                                refreshCurrentTab()
                                             }
                                         },
                                     )
@@ -2381,10 +2829,84 @@ class SparkSettingsActivity : Activity() {
         }.apply {
             rowViews[id] = this
             setBackgroundColor(if (id in selected) COLOR_SELECTED else 0x00000000)
-            setOnLongClickListener {
-                if (id in selected) selected -= id else selected += id
-                applySelection()
-                true
+            // 长按拖拽多选：长按起始行后，手指滑过的行批量选中/取消
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        // 一律返回 true 才能收到后续 MOVE（否则长按拖拽永远不触发）。
+                        // CheckBox 的点击在 UP 时按落点手动 toggle。
+                        dragStartX = event.rawX
+                        dragStartY = event.rawY
+                        dragSelecting = false
+                        dragMoved = false
+                        dragHandled.clear()
+                        val targetId = id
+                            dragLongPress.postDelayed({
+                                dragSelecting = true
+                                multiSelectMode = true // 长按触发多选 → 显示勾选框
+                                dragOriginalSelection = selected.toSet()
+                                dragAnchorId = targetId
+                                dragSelectValue = targetId !in selected
+                                dragHandled.clear()
+                            // 关键：禁止父 ScrollView 在 MOVE 时抢走事件
+                            generateSequence(v.parent) { it.parent }
+                                .forEach { it.requestDisallowInterceptTouchEvent(true) }
+                            dragApplyAt(dragStartX, dragStartY)
+                            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                        }, 400L)
+                        true
+                    }
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        dragLastX = event.rawX
+                        dragLastY = event.rawY
+                        if (dragSelecting) {
+                            dragApplyAt(event.rawX, event.rawY)
+                            updateDragAutoScroll(event.rawY)
+                            true
+                        } else {
+                            if (kotlin.math.abs(event.rawY - dragStartY) > 12 || kotlin.math.abs(event.rawX - dragStartX) > 12) {
+                                dragMoved = true
+                                dragLongPress.removeCallbacksAndMessages(null)
+                            }
+                            // 未进入拖拽时不拦截，让外层 ScrollView 正常滚动
+                            false
+                        }
+                    }
+                    android.view.MotionEvent.ACTION_UP -> {
+                        dragLongPress.removeCallbacksAndMessages(null)
+                        stopDragAutoScroll()
+                        val wasDragging = dragSelecting
+                        dragSelecting = false
+                        generateSequence(v.parent) { it.parent }
+                            .forEach { it.requestDisallowInterceptTouchEvent(false) }
+                        if (wasDragging) {
+                            true
+                        } else if (!dragMoved) {
+                            // 短按 CheckBox 区域：手动 toggle（DOWN 被我们拦截了，CheckBox 收不到点击）
+                            val box = rowChecks[id]
+                            val boxRight = box?.let { it.x + it.width } ?: 0f
+                            if (box != null && event.x <= boxRight + dp(6)) {
+                                box.isChecked = !box.isChecked
+                                true
+                            } else {
+                                // 短按行其他区域：进入编辑页
+                                v.performClick()
+                                true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    android.view.MotionEvent.ACTION_CANCEL -> {
+                        dragLongPress.removeCallbacksAndMessages(null)
+                        stopDragAutoScroll()
+                        dragSelecting = false
+                        generateSequence(v.parent) { it.parent }
+                            .forEach { it.requestDisallowInterceptTouchEvent(false) }
+                        false
+                    }
+                    else -> false
+                }
             }
         }
     }
@@ -4256,14 +4778,8 @@ class SparkSettingsActivity : Activity() {
                 val inner =
                     column().apply {
                         visibility = if (autoWakePanelOpen) android.view.View.VISIBLE else android.view.View.GONE
-                        addView(
-                            text(
-                                "定时到点会拉起抖音进程让模块注入并跑一轮续火花。国产 ROM 还需下面两步放行后台，否则闹钟到点也不执行。",
-                                12f,
-                                COLOR_DIM,
-                            ).apply { setPadding(dp(14), dp(2), dp(14), dp(8)) },
-                        )
-                        addView(oemGuideCard().apply { setPadding(0, 0, 0, dp(8)) })
+                                     addView(strategyCard())
+                                     addView(oemGuideCard().apply { setPadding(0, 8, 0, dp(8)) })
                     }
                 val chevron = icon(if (autoWakePanelOpen) UiKit.Icons.FOLD else UiKit.Icons.UNFOLD, 15f, COLOR_DIM)
                 addView(
@@ -4279,13 +4795,19 @@ class SparkSettingsActivity : Activity() {
                                         addView(text("定时自启续火花", 15f, COLOR_TEXT, bold = true))
                                         val timeLabel =
                                             text(
-                                                "每天 ${"%02d:%02d".format(config.autoWakeMinute / 60, config.autoWakeMinute % 60)} 拉起抖音 · 点此改时间",
+                                                if (config.autoWakeAggressive) {
+                                                    "激进模式：每天 00:01 起尽力补续"
+                                                } else {
+                                                    "每天 ${"%02d:%02d".format(config.autoWakeMinute / 60, config.autoWakeMinute % 60)} 拉起抖音 · 点此改时间"
+                                                },
                                                 11f,
                                                 COLOR_ACCENT,
                                             ).apply {
                                                 setPadding(0, dp(3), 0, 0)
-                                                isClickable = true
-                                                setOnClickListener { showWakeTimePicker(config.autoWakeMinute) }
+                                                isClickable = !config.autoWakeAggressive
+                                                setOnClickListener {
+                                                    if (!config.autoWakeAggressive) showWakeTimePicker(config.autoWakeMinute)
+                                                }
                                             }
                                         addView(timeLabel)
                                     },
@@ -4309,7 +4831,7 @@ class SparkSettingsActivity : Activity() {
                                         }
                                         Toast.makeText(
                                             this@SparkSettingsActivity,
-                                            "请先完成下面的「电池不优化」设置，再打开开关",
+                                            "请先完成下面的「①自启动 ②厂商电池优化 ③原生电池优化」设置，再打开开关",
                                             Toast.LENGTH_LONG,
                                         ).show()
                                         return@setOnClickListener

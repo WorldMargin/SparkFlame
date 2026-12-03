@@ -379,6 +379,32 @@ class SparkSettingsActivity : Activity() {
         // 自启日志：回前台时结算最近一条的响应/存活（抖音心跳已更新）
         runCatching { com.worldmargin.autospark.app.provider.WakeLog.reconcile(this) }
         render()
+        calibrateTileState()
+    }
+
+    /**
+     * 校准 Tile 状态：主动请求系统回调 onStartListening。
+     * Tile 在面板上才会回调 → TileStateStore 置 true；校准期跳过自启检查。
+     * 不用超时判 false（系统可能缓存绑定不回调，会误清掉正确状态）。
+     */
+    private fun calibrateTileState() {
+        val store = com.worldmargin.autospark.app.provider.TileStateStore
+        store.beginCalibration()
+        runCatching {
+            android.service.quicksettings.TileService.requestListeningState(
+                this,
+                android.content.ComponentName(this, com.worldmargin.autospark.app.provider.WakeTileService::class.java),
+            )
+        }
+        // 给系统一点时间回调；窗口结束后若状态变化则局部刷新按钮（不动整页）。
+        val before = store.isAdded(this)
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+            {
+                store.endCalibration()
+                if (!isFinishing && !isDestroyed && store.isAdded(this) != before) refreshSubPage()
+            },
+            1200,
+        )
     }
 
     /** 上次向宿主请求资源同步的时间（避免每次回前台都敲一遍）。 */
@@ -1373,7 +1399,7 @@ class SparkSettingsActivity : Activity() {
         ).show()
     }
 
-    /** 引导卡片里的圆角按钮：主按钮蓝底白字，次按钮灰底深字，禁用态变淡。 */
+    /** 引导卡片里的圆角按钮：主按钮蓝底白字，次按钮浅蓝底蓝字，禁用态灰底灰字。 */
     private fun guideButton(
         label: String,
         primary: Boolean,
@@ -1385,7 +1411,7 @@ class SparkSettingsActivity : Activity() {
                 when {
                     !enabled -> 0xFFE8E8EC.toInt()
                     primary -> COLOR_ACCENT
-                    else -> COLOR_CARD
+                    else -> 0xFFE3EDFF.toInt()
                 },
                 8,
             )
@@ -1393,7 +1419,7 @@ class SparkSettingsActivity : Activity() {
                 when {
                     !enabled -> COLOR_DIM
                     primary -> 0xFFFFFFFF.toInt()
-                    else -> COLOR_TEXT
+                    else -> COLOR_ACCENT
                 },
             )
             textSize = 13f
@@ -1452,7 +1478,7 @@ class SparkSettingsActivity : Activity() {
                                     if (cfg.autoWakeAggressive) {
                                         ConfigStore.update(this@SparkSettingsActivity) { it.copy(autoWakeAggressive = false) }
                                         com.worldmargin.autospark.app.provider.AutoWakeScheduler.reschedule(this@SparkSettingsActivity)
-                                        render()
+                                        refreshSubPage()
                                     }
                                 }.apply {
                                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -1463,7 +1489,7 @@ class SparkSettingsActivity : Activity() {
                                     if (!cfg.autoWakeAggressive) {
                                         ConfigStore.update(this@SparkSettingsActivity) { it.copy(autoWakeAggressive = true) }
                                         com.worldmargin.autospark.app.provider.AutoWakeScheduler.reschedule(this@SparkSettingsActivity)
-                                        render()
+                                        refreshSubPage()
                                     }
                                 }.apply {
                                     layoutParams =
@@ -1479,10 +1505,71 @@ class SparkSettingsActivity : Activity() {
         }
     }
 
+    /**
+     * 请求系统把控制中心磁贴加入快捷面板。
+     * 官方 API 在 android.app.StatusBarManager（不是 TileService），API 33 起可用，
+     * 结果码：2=已添加、1=已存在、0=未添加，1000~1005=错误。
+     */
+    /**
+     * 请求系统把控制中心磁贴加入快捷面板（仅首次可用）。
+     * vivo 上 Tile 删除后再点会返回 ALREADY_ADDED 且不弹窗——系统限制，无法绕过，
+     * 这时 Toast 提示用户去控制中心编辑页手动添加（不弹对话框）。
+     */
+    private fun requestAddTile() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) {
+            Toast.makeText(this, "请到控制中心编辑页添加「星火燎原」", Toast.LENGTH_LONG).show()
+            return
+        }
+        val manager = getSystemService(android.app.StatusBarManager::class.java)
+        if (manager == null) {
+            Toast.makeText(this, "请到控制中心编辑页添加「星火燎原」", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            manager.requestAddTileService(
+                android.content.ComponentName(this, com.worldmargin.autospark.app.provider.WakeTileService::class.java),
+                getString(com.worldmargin.autospark.R.string.spark_name),
+                android.graphics.drawable.Icon.createWithResource(this, com.worldmargin.autospark.R.drawable.ic_tile_spark),
+                java.util.concurrent.Executor { r -> android.os.Handler(android.os.Looper.getMainLooper()).post(r) },
+            ) { result ->
+                when (result) {
+                    android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED -> {
+                        com.worldmargin.autospark.app.provider.TileStateStore.setAdded(this@SparkSettingsActivity, true)
+                        refreshSubPage()
+                        Toast.makeText(this@SparkSettingsActivity, "已添加控制中心图标", Toast.LENGTH_SHORT).show()
+                    }
+                    android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED -> {
+                        // 组件注册过但面板上未必有：校准后仍显示未添加，则提示手动路径。
+                        Toast.makeText(this@SparkSettingsActivity, "若控制中心未显示，请到编辑页添加", Toast.LENGTH_LONG).show()
+                        calibrateTileState()
+                    }
+                    android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED -> {
+                        Toast.makeText(this@SparkSettingsActivity, "未添加", Toast.LENGTH_SHORT).show()
+                    }
+                    else -> {
+                        Toast.makeText(this@SparkSettingsActivity, "请到控制中心编辑页添加「星火燎原」", Toast.LENGTH_LONG).show()
+                        calibrateTileState()
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            Toast.makeText(this, "请到控制中心编辑页添加「星火燎原」", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /**
+     * 控制中心 Tile 是否已添加。
+     * 以系统回调记录的 TileStateStore 为准：vivo 对第三方 App 隐藏 sysui_qs_tiles，
+     * 直接读会得到空串，导致永远显示"未添加"。
+     */
+    private fun isTileAdded(): Boolean =
+        com.worldmargin.autospark.app.provider.TileStateStore.isAdded(this)
+
     /** OEM 后台保活引导卡片：品牌 / 电池状态 + 两个跳转按钮 + 手动路径兜底。 */
     private fun oemGuideCard(): View {
         val guide = com.worldmargin.autospark.app.provider.OemBatteryGuide
         val ignored = guide.isIgnoringBatteryOptimizations(this)
+        val tileAdded = isTileAdded()
         return card().apply {
             addView(
                 column().apply {
@@ -1504,7 +1591,7 @@ class SparkSettingsActivity : Activity() {
                                         marginStart = dp(6)
                                         gravity = Gravity.CENTER_VERTICAL
                                     }
-                                    tooltipText = "三项后台权限需分别设置"
+                                    tooltipText = "四项设置需分别完成"
                                     setOnClickListener {
                                         AlertDialog
                                             .Builder(this@SparkSettingsActivity)
@@ -1514,7 +1601,8 @@ class SparkSettingsActivity : Activity() {
                                                     "两套独立开关，互不覆盖，必须分别设置。\n\n" +
                                                     "① 自启动：允许 alarm 唤醒本模块进程。\n" +
                                                     "② 厂商电池优化：在厂商的后台耗电管理里把本 App 设为「允许后台高耗电 / 不受限制」。\n" +
-                                                    "③ 原生电池优化：在系统弹窗里把本 App 设为「不优化」（豁免 Doze 冻结）。\n\n" +
+                                                    "③ 原生电池优化：在系统弹窗里把本 App 设为「不优化」（豁免 Doze 冻结）。\n" +
+                                                    "④ 控制中心图标：添加后每次下拉控制中心都会触发一次检查，相当于多一个不依赖闹钟的机会窗口。\n\n" +
                                                     "注意：厂商那一项的状态无法由程序读取，需你手动确认；" +
                                                     "定时能否触发，以「自启日志」里有没有记录为准。",
                                             )
@@ -1590,8 +1678,17 @@ class SparkSettingsActivity : Activity() {
                                 },
                             )
                             addView(
-                                View(this@SparkSettingsActivity).apply {
-                                    layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+                                guideButton(
+                                    if (tileAdded) "④ 控制中心图标 ✓" else "④ 控制中心图标",
+                                    primary = !tileAdded,
+                                    enabled = !tileAdded,
+                                ) {
+                                    requestAddTile()
+                                }.apply {
+                                    layoutParams =
+                                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                            marginStart = dp(10)
+                                        }
                                 },
                             )
                         },

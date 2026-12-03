@@ -24,7 +24,24 @@ class WakeTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
+        val app = applicationContext
+        // Tile 在面板上系统才会回调 → 落盘"已添加"（重装后无 onTileAdded 时靠这里校正）。
+        TileStateStore.noteListening(app)
+        // App 主动校准请求触发的绑定不算用户下拉，跳过自启检查，避免打开设置页就拉起抖音。
+        if (TileStateStore.isCalibrating()) return
         checkAndWake()
+    }
+
+    /** 系统回调：Tile 被加入快捷面板——这是判断"已添加"的权威信号。 */
+    override fun onTileAdded() {
+        super.onTileAdded()
+        TileStateStore.setAdded(applicationContext, true)
+    }
+
+    /** 系统回调：Tile 被移出快捷面板——同步撤销"已添加"状态。 */
+    override fun onTileRemoved() {
+        super.onTileRemoved()
+        TileStateStore.setAdded(applicationContext, false)
     }
 
     private fun checkAndWake() {

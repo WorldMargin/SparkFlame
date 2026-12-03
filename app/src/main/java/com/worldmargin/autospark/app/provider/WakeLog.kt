@@ -38,8 +38,12 @@ object WakeLog {
         val responded: Boolean?,
         val responseMs: Long?,
         val aliveMs: Long,
+        val skipped: Boolean = false,
     ) {
         val timeText: String get() = fmt.format(Date(at))
+        /** UI 筛选用的结果标签：跳过优先于响应状态。 */
+        val resultText: String
+            get() = if (skipped) "已跳过" else respondedText
         val respondedText: String
             get() =
                 when (responded) {
@@ -160,6 +164,54 @@ object WakeLog {
         write(context, arr)
     }
 
+    /**
+     * 记一条「已跳过」：这次唤醒窗口被触达了（alarm / Job / 控制中心），
+     * 但因为今天已成功续火花而主动跳过 fork。跳过也算一次自启尝试，必须留痕。
+     */
+    @Synchronized
+    fun addSkipped(
+        context: Context,
+        source: String,
+    ) {
+        val arr = readArray(context)
+        arr.put(
+            JSONObject()
+                .put("at", System.currentTimeMillis())
+                .put("source", source)
+                .put("skipped", true)
+                .put("launched", false)
+                .put("responded", JSONObject.NULL)
+                .put("responseMs", JSONObject.NULL)
+                .put("aliveMs", 0L),
+        )
+        write(context, arr)
+    }
+
+    /** 同一天同一来源最多留一条「跳过」，避免 15 分钟 Job 把日志刷屏。 */
+    @Synchronized
+    fun addSkippedOncePerDay(
+        context: Context,
+        source: String,
+    ) {
+        val arr = readArray(context)
+        val today =
+            java.text.SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
+        val already =
+            (0 until arr.length()).any { i ->
+                val o = arr.optJSONObject(i) ?: return@any false
+                o.optBoolean("skipped", false) &&
+                    o.optString("source") == source &&
+                    java.text.SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date(o.optLong("at", 0L))) == today
+            }
+        if (already) return
+        addSkipped(context, source)
+    }
+
+    /** 清空全部自启记录（用户主动点「清空」时调用）。 */
+    fun clear(context: Context) {
+        runCatching { file(context).writeText("[]") }
+    }
+
     private fun readArray(context: Context): JSONArray {
         val f = file(context)
         val arr =
@@ -201,6 +253,7 @@ object WakeLog {
             responded = responded,
             responseMs = responseMs,
             aliveMs = optLong("aliveMs", -1L),
+            skipped = optBoolean("skipped", false),
         )
     }
 }

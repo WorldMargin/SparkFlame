@@ -676,6 +676,17 @@ object AutoSparkBridge {
                                 .onFailure { ModLog.e("探活回执发送失败", it) }
                         }
 
+                        ConfigContract.ACTION_AUTO_WAKE_FIRE -> {
+                            // 定时自启标记（带时间戳）：超 3 分钟视为残留，丢弃且不自杀。
+                            val firedAt = intent.getLongExtra("at", 0L)
+                            val age = System.currentTimeMillis() - firedAt
+                            val expired = firedAt <= 0L || age > 3 * 60 * 1000L
+                            autoWakeTriggered.set(!expired)
+                            val line = "自启标记：${if (expired) "过期(age=$age ms)，丢弃" else "有效(age=$age ms)"}"
+                            ModLog.i(line)
+                            runCatching { java.io.File(context.filesDir, "autostart_trace.log").appendText("${System.currentTimeMillis()} $line\n") }
+                        }
+
                         ConfigContract.ACTION_SEND_NOW -> {
                             val targets = intent.getStringArrayListExtra(ConfigContract.EXTRA_TARGETS).orEmpty()
                             Thread({ sendNowAndNotify(context, targets) }, "spark-send").apply { isDaemon = true }.start()
@@ -730,6 +741,7 @@ object AutoSparkBridge {
                 addAction(ConfigContract.ACTION_SEND_NOW)
                 addAction(ConfigContract.ACTION_PING_HOST)
                 addAction(ConfigContract.ACTION_RES_SYNC)
+                addAction(ConfigContract.ACTION_AUTO_WAKE_FIRE)
                 addAction("com.worldmargin.autospark.action.DUMP_STICKER")
                 addAction("com.worldmargin.autospark.action.TEST_STICKER")
             }
@@ -768,7 +780,7 @@ object AutoSparkBridge {
             } else {
                 "手动发送未执行：${summary.optString("error")}"
             }
-        HostTrace.add(context, line)
+        HostTrace.add(context, HostTrace.CAT_RUN, line)
         ModLog.i(line)
         if (toast) {
             val brief = line.lineSequence().first()
@@ -888,7 +900,7 @@ object AutoSparkBridge {
     private fun refreshAndNotify(context: Context) {
         wakeModule(context)
         val outcome = refreshSnapshot(context)
-        HostTrace.add(context, if (outcome.ok) "手动刷新成功：${outcome.detail}" else "手动刷新失败：${outcome.detail}")
+        HostTrace.add(context, HostTrace.CAT_RUN, if (outcome.ok) "手动刷新成功：${outcome.detail}" else "手动刷新失败：${outcome.detail}")
         if (!outcome.ok) return
         runCatching { context.sendBroadcast(Intent(ConfigContract.ACTION_SNAPSHOT_UPDATED)) }
             .onFailure { ModLog.e("快照更新广播发送失败", it) }
@@ -901,6 +913,32 @@ object AutoSparkBridge {
 
     /** 当前是否有可见 Activity（用 started 计数判断）。 */
     private val visibleActivities = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 本轮是否由定时自启（alarm fork）触发——只有自启才允许跑完自杀。 */
+    private val autoWakeTriggered = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * 定时自启跑完续火花后，若用户没在用抖音（无可见 Activity）就自杀进程省电：
+     * 保证下次 alarm fork 出的是全新进程 → 注入 hook 必然重新跑 → 续火花必然执行。
+     * 用户正在刷抖音（visibleActivities>0）或手动打开（无自启标记）时绝不自杀。
+     */
+    private fun suicideIfIdle(context: Context) {
+        val visible = visibleActivities.get()
+        val auto = autoWakeTriggered.get()
+        fun trace(msg: String) {
+            ModLog.i(msg)
+            runCatching { java.io.File(context.filesDir, "autostart_trace.log").appendText("${System.currentTimeMillis()} $msg\n") }
+        }
+        if (!auto || visible > 0) {
+            trace("自启后不自杀：auto=$auto visible=$visible")
+            return
+        }
+        // 给日志落盘一点时间，再杀自己
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            trace("自启完成且无可见 Activity，自杀进程省电")
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }, 200)
+    }
 
     /** 值守是否已经挂上（避免重复注册生命周期回调）。 */
     private val watcherInstalled = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -1044,12 +1082,13 @@ object AutoSparkBridge {
         try {
             // 先把快照写回模块 App：跨天补跑不需要用户打开 App 也能看到最新数据
             pushSnapshotToModule(context)
-            val summary = runRenew(context, respectEnabled = true)
+            // 跨天补跑：有 lastRunDay 保证一天只跑一次，这时弹一次 toast 告知结果
+            val summary = runRenew(context, respectEnabled = true, toast = true)
             if (summary.optBoolean("ok")) {
                 markRunDay(context, today)
                 lastAutoRunMs = System.currentTimeMillis()
                 val sent = summary.optJSONArray("sent")?.length() ?: 0
-                HostTrace.add(context, "跨天补跑完成：已发 $sent 个")
+                HostTrace.add(context, HostTrace.CAT_RUN, "跨天补跑完成：已发 $sent 个")
             }
             // 发完再刷一次：状态 / 已发记录都变了
             pushSnapshotToModule(context, attempts = 2)
@@ -1105,12 +1144,12 @@ object AutoSparkBridge {
         while (true) {
             val outcome = refreshSnapshot(context)
             if (outcome.ok) {
-                HostTrace.add(context, "快照已同步到 App：${outcome.detail}")
+                HostTrace.add(context, HostTrace.CAT_SNAPSHOT, "已同步到 App：${outcome.detail}")
                 return true
             }
             attempt++
             if (attempt >= attempts) {
-                HostTrace.add(context, "快照同步失败：${outcome.detail}")
+                HostTrace.add(context, HostTrace.CAT_ERROR, "快照同步失败：${outcome.detail}")
                 return false
             }
             runCatching { Thread.sleep(RETRY_DELAY_MS) }
@@ -1129,11 +1168,12 @@ object AutoSparkBridge {
         respectEnabled: Boolean,
         only: Set<String> = emptySet(),
         ignoreSentToday: Boolean = false,
+        toast: Boolean = false,
     ): JSONObject {
         // 同一时刻只允许一轮：否则「启动补跑 + 前台补跑」会各发一次
         if (!renewRunning.compareAndSet(false, true)) return error("上一轮还在发送，请稍候")
         return try {
-            runRenewLocked(context, respectEnabled, only, ignoreSentToday)
+            runRenewLocked(context, respectEnabled, only, ignoreSentToday, toast)
         } finally {
             renewRunning.set(false)
         }
@@ -1144,6 +1184,7 @@ object AutoSparkBridge {
         respectEnabled: Boolean,
         only: Set<String> = emptySet(),
         ignoreSentToday: Boolean = false,
+        toast: Boolean = false,
     ): JSONObject {
         // 兜底闸门：未通过签名校验（且未授权）时不读配置、不碰会话、不发消息
         if (!AuthGate.allowed(context)) return error("签名校验未通过（模块可能被改包）")
@@ -1187,9 +1228,8 @@ object AutoSparkBridge {
             }
             candidates += conversation
         }
-        HostTrace.add(context, "待续 ${candidates.size} 个")
         if (candidates.isEmpty()) {
-            com.worldmargin.autospark.core.DouToastHelper.show(context, "（今日已无需发送）")
+            if (toast) com.worldmargin.autospark.core.DouToastHelper.show(context, "（今日已无需发送）")
             return JSONObject()
                 .put("ok", true)
                 .put("today", today)
@@ -1215,8 +1255,7 @@ object AutoSparkBridge {
             } else {
                 "（待发 $toSend 个 · 待对方回复 $waitingReply 个）"
             }
-        HostTrace.add(context, "待发 $toSend 个，待对方回复 $waitingReply 个")
-        com.worldmargin.autospark.core.DouToastHelper.show(context, pendingHint)
+        if (toast) com.worldmargin.autospark.core.DouToastHelper.show(context, pendingHint)
 
         // 第二遍：真正发送
         // 同一轮里同一个会话只发一次：IM 列表万一返回重复项，也不会发两条
@@ -1363,7 +1402,7 @@ object AutoSparkBridge {
 
         applyScriptMutations(context, config, pendingSandbox, pendingSandboxDeletes, macroOps)
         val skippedCount = skipped.length()
-        com.worldmargin.autospark.core.DouToastHelper.show(
+        if (toast) com.worldmargin.autospark.core.DouToastHelper.show(
             context,
             "（星火燎原：已发 ${sent.length()} 个" +
                 (if (skippedCount > 0) "，跳过 $skippedCount 个" else "") +
@@ -1454,7 +1493,7 @@ object AutoSparkBridge {
                     runCatching { Thread.sleep(200L) }
                 }
                 if (!ok) {
-                    HostTrace.add(context, "表情资源同步中断（第 ${index + 1}/$total 片）")
+                    HostTrace.add(context, HostTrace.CAT_ERROR, "表情资源同步中断（第 ${index + 1}/$total 片）")
                     // 首片就失败通常是模块 App 处于停用状态：静默等下次启动重试
                     if (sentChunks > 0) {
                         com.worldmargin.autospark.core.DouToastHelper.show(context, "（星火燎原：表情更新中断，下次重试）")
@@ -1469,7 +1508,7 @@ object AutoSparkBridge {
                 }
             }
             com.worldmargin.autospark.core.DouToastHelper.show(context, "（星火燎原：表情已更新，共 ${files.size} 个）")
-            HostTrace.add(context, "表情资源已同步：${files.size} 个（版本 $version，$total 片）")
+            HostTrace.add(context, HostTrace.CAT_RESOURCE, "表情资源已同步：${files.size} 个（版本 $version，$total 片）")
             true
         }.getOrDefault(false)
 
@@ -1482,11 +1521,15 @@ object AutoSparkBridge {
         }
         Thread(
             {
+                // 只有【用户主动打开抖音】这次启动才弹 toast；
+                // 定时自启（alarm fork，无人值守）不弹，避免打扰。
+                // 从后台切回 / 页内切换走的是 scanOnForeground / pushSnapshot，都不弹。
+                val showToast = !autoWakeTriggered.get()
                 wakeModule(context)
                 // 表情 / 贴纸目录 / 贴纸图：按「刷新时机」触发，拉全后不再每次启动都查
                 runCatching { ResourceSync.maybeSync(context) }
-                HostTrace.start(context, "已安排：探测 IM 就绪，就绪即发送")
-                com.worldmargin.autospark.core.DouToastHelper.show(context, "（星火燎原：正在检测火花状态）")
+                HostTrace.start(context, "进程启动：已安排探测 IM 就绪")
+                if (showToast) com.worldmargin.autospark.core.DouToastHelper.show(context, "（星火燎原：正在检测火花状态）")
                 runCatching {
                     Thread.sleep(START_DELAY_MS)
                     // 冷启动时 IM 可能还没就绪，会话列表取不到就退避重试
@@ -1496,13 +1539,13 @@ object AutoSparkBridge {
                         attempt++
                         // 探测很密，每 4 次记一条，避免把宿主轨迹刷满
                         if (attempt % 4 == 0) {
-                            HostTrace.add(context, "第 $attempt 次探测未就绪：${outcome.detail}")
+                            HostTrace.add(context, HostTrace.CAT_IM, "第 $attempt 次探测未就绪")
                         }
                         if (attempt >= MAX_ATTEMPTS) {
-                            HostTrace.add(context, "探测 $MAX_ATTEMPTS 次仍未就绪，本次跳过")
+                            HostTrace.add(context, HostTrace.CAT_ERROR, "探测 $MAX_ATTEMPTS 次仍未就绪，本次跳过")
                             ModLog.i("会话列表未就绪，本次不续火花")
                             // 报结果：不能只弹「正在检测」就没下文
-                            com.worldmargin.autospark.core.DouToastHelper.show(
+                            if (showToast) com.worldmargin.autospark.core.DouToastHelper.show(
                                 context,
                                 "（星火燎原：IM 未就绪，本次已跳过）",
                             )
@@ -1511,26 +1554,28 @@ object AutoSparkBridge {
                         Thread.sleep(RETRY_DELAY_MS)
                         outcome = refreshSnapshot(context)
                     }
-                    HostTrace.add(context, "IM 已就绪（探测 $attempt 次），快照已写入")
-                    val summary = runRenew(context, respectEnabled = true)
+                    HostTrace.add(context, HostTrace.CAT_IM, "已就绪（探测 $attempt 次）")
+                    val summary = runRenew(context, respectEnabled = true, toast = showToast)
                     if (summary.optBoolean("ok")) {
                         markRunDay(context, dayFormat.format(Date()))
                         val line =
                             "续火花结果：已发 ${summary.optJSONArray("sent")?.length() ?: 0} / " +
                                 "跳过 ${summary.optJSONArray("skipped")?.length() ?: 0} / " +
                                 "失败 ${summary.optJSONArray("failed")?.length() ?: 0}"
-                        HostTrace.add(context, line)
+                        HostTrace.add(context, HostTrace.CAT_RUN, "一轮续火花执行完成")
                         ModLog.i(line)
+                        // 定时自启跑完，无用户交互则自杀省电（下次 fork 必为全新进程）
+                        runCatching { suicideIfIdle(context) }
                     } else {
                         val reason = summary.optString("error").ifBlank { "未知原因" }
-                        HostTrace.add(context, "续火花未执行：$reason")
+                        HostTrace.add(context, HostTrace.CAT_ERROR, "续火花未执行：$reason")
                         ModLog.i("自动续火花未执行：$reason")
-                        com.worldmargin.autospark.core.DouToastHelper.show(context, "（星火燎原：$reason）")
+                        if (showToast) com.worldmargin.autospark.core.DouToastHelper.show(context, "（星火燎原：$reason）")
                     }
                 }.onFailure {
-                    HostTrace.add(context, "执行异常：${it.message ?: it.toString()}")
+                    HostTrace.add(context, HostTrace.CAT_ERROR, "执行异常：${it.message ?: it.toString()}")
                     ModLog.e("自动续火花执行异常", it)
-                    com.worldmargin.autospark.core.DouToastHelper.show(context, "（星火燎原：执行异常）")
+                    if (showToast) com.worldmargin.autospark.core.DouToastHelper.show(context, "（星火燎原：执行异常）")
                 }
             },
             "spark-autospark",
@@ -1545,38 +1590,9 @@ object AutoSparkBridge {
         fetched: Fetched,
     ) {
         val conversations = fetched.conversations ?: return
-        val total = conversations.length()
-        HostTrace.add(context, "IM 会话 ${fetched.total} 条，进入快照的 $total 条")
-        // 逐会话明细只保留前 8 条摘要 + 1 条 raw 样本：
-        // 原来每条写 2 行（摘要 + 700 字 raw），200 会话会把「续火花结果」等关键行全部冲出 60 行窗口。
-        val detailLimit = 8
-        var rawSampleLogged = false
-        for (index in 0 until total) {
-            val conversation = conversations.optJSONObject(index) ?: continue
-            val spark = conversation.optJSONObject("spark")
-            if (index < detailLimit) {
-                val name = conversation.optString("remarkName").ifBlank { conversation.optString("name") }
-                val summary =
-                    if (spark == null) {
-                        "无火花数据"
-                    } else {
-                        "state=${spark.optInt("state", -1)} days=${spark.optInt("days")} " +
-                            "text=${spark.optString("stateText")} level=${spark.optString("level")}"
-                    }
-                HostTrace.add(context, "$name · $summary")
-            }
-            // raw 协议串只留一条样本（去掉会话名、截断 200 字），避免刷屏+泄露昵称
-            if (!rawSampleLogged) {
-                val raw = spark?.optString("raw")?.takeIf { it.isNotBlank() }
-                if (raw != null) {
-                    HostTrace.add(context, "raw 样本=${raw.take(200)}")
-                    rawSampleLogged = true
-                }
-            }
-        }
-        if (total > detailLimit) {
-            HostTrace.add(context, "（其余 ${total - detailLimit} 条会话明细已省略）")
-        }
+        // 宿主日志只记宿主层面的 IM 概况；会话明细/火花状态/raw 协议串属于业务数据，
+        // 由「续火花」页展示，不再写进宿主日志（避免冲掉关键运行事件、也避免泄露昵称）。
+        HostTrace.add(context, HostTrace.CAT_IM, "会话列表已返回 ${conversations.length()} 条")
     }
 
     /** 会话列表 + 失败原因（失败原因会写进宿主简报，便于定位是哪一步断了）。 */

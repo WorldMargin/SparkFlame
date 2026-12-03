@@ -73,6 +73,7 @@ native 代码」。两个 ABI（`arm64-v8a` / `armeabi-v7a`）各自编译一份
 思路上的致谢：
 
 - **yfishyon/doumcp** —— 抖音逆向与注入能力的基础（会话、IM 发送、火花字段等）
+- **tiantong007** —— 互动表情 msgType=5 的方案与抓包结论（issue #1）：消息构造点、content 字段与参数路径
 - **WorldMargin** —— 模板 / 宏 / 函数 这套组合思路，以及 **DouYinSpark 油猴脚本原作**
 - **DeepSeek** —— 把 DouYinSpark 油猴脚本的完整逻辑迁移至安卓
 

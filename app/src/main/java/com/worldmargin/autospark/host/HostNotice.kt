@@ -19,10 +19,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object HostNotice {
     /** 改这个值 = 触发一次新的提醒。 */
-    private const val NOTICE_ID = "v1.5.7"
+    private const val NOTICE_ID = "v1.8.0"
 
-    private const val TITLE = "星火燎原已更新"
-    private const val BODY = "表情面板支持搜索，并会从抖音同步表情资源；脚本筛选会话请传函数。"
+    private const val TITLE = "星火燎原 v1.8.0"
+    private const val BODY =
+        "修复抖音 41.4.0 的头像/昵称；新增 DexKit 特征识别适配后续混淆，版本变化后首次打开会先扫描并提示进度。"
 
     private const val FILE = "spark_notice_id"
 

@@ -4,6 +4,7 @@ libxposed-api = "102.0.0"
 rhino = "1.7.15"
 sora-editor = "0.24.4"
 webkit = "1.12.1"
+dexkit = "2.0.6"
 
 [plugins]
 agp-app = { id = "com.android.application", version.ref = "agp" }
@@ -14,3 +15,4 @@ rhino = { group = "org.mozilla", name = "rhino", version.ref = "rhino" }
 sora-editor-bom = { group = "io.github.rosemoe", name = "editor-bom", version.ref = "sora-editor" }
 sora-editor = { group = "io.github.rosemoe", name = "editor" }
 webkit = { group = "androidx.webkit", name = "webkit", version.ref = "webkit" }
+dexkit = { group = "org.luckypray", name = "dexkit", version.ref = "dexkit" }

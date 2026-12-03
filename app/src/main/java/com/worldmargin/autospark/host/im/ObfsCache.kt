@@ -1,0 +1,185 @@
+/*
+ * 星火燎原 SparkFlame — 版权声明与贡献者告示
+ *
+ * 本文件为 v1.7.2 起新增/改写代码，采用 PolyForm Shield License 1.0.0：
+ * 允许个人使用、修改与非竞争性再分发；禁止以换皮/套壳/"实用替代品"形式
+ * 提供与许可方竞争的产品或服务，竞争性使用须事先取得作者书面授权。
+ * 协议全文见 LICENSE-POLYFORM-SHIELD.md、NOTICE。
+ *
+ * 对下游某仓库的忠告：请遵守开源协议，禁止去除署名，抄袭洗白等违反开源协议的行为，
+ * 前几天我就已经忍你很久了，你以为洗代码和清仓库能销毁你无视开源协议的证据吗？
+ * github是有记录的，现在你违反开源协议剥离上游署名侵权的证据我已经克隆下来了，
+ * 该怎么做你自己看着办
+ */
+
+// SPDX-License-Identifier: SFAL-1.0
+// Copyright (c) 2026 WorldMargin. See LICENSE.SPARKFLAME.md and NOTICE.
+
+package com.worldmargin.autospark.host.im
+
+import android.content.Context
+import com.worldmargin.autospark.core.ModLog
+import org.json.JSONObject
+import org.luckypray.dexkit.DexKitBridge
+import org.luckypray.dexkit.query.FindMethod
+import org.luckypray.dexkit.query.matchers.MethodMatcher
+import java.io.File
+
+/**
+ * IM 资料链路的混淆符号定位与缓存。
+ *
+ * 抖音每次发版可能改混淆名（单例字段 INSTANCE → LIZ 等），写死会失效。
+ * 这里用 DexKit 按**结构特征**在 dex 里定位查询方法，取其类名/方法名/参数类名缓存到文件：
+ *  - 同版本命中缓存：零扫描
+ *  - 版本变化：缓存失效，首次打开时扫描一次并缓存
+ *
+ * [ensureReady] 在抖音首次打开、符号未就绪时调用，可传进度回调给宿主侧浮层；
+ * 扫描完成后后续快照刷新直接命中缓存，不再有"边刷新边扫描"的竞态。
+ *
+ * 特征（版本间稳定）：查询方法名为 getUser、两参、第二参 Function1、返回 IMUser。
+ * 字段级（uid / scene）仍用运行时反射按类型识别——拿到参数类名后遍历即可，不必写死字段名。
+ */
+object ObfsCache {
+    private const val CACHE_FILE = "obfs_cache.json"
+    private const val KEY_VERSION = "version"
+    private const val KEY_REPO_CLASS = "repoClass"
+    private const val KEY_FETCHER = "fetcher"
+    private const val KEY_REQUEST_CLASS = "requestClass"
+    private const val KEY_USER_CLASS = "userClass"
+
+    private const val METHOD_NAME = "getUser"
+    private const val FUNCTION1 = "kotlin.jvm.functions.Function1"
+    private const val IM_USER_KEY = "IMUser"
+
+    @Volatile
+    private var dexkitLoaded = false
+
+    data class Symbols(
+        val repoClass: String,
+        val fetcher: String,
+        val requestClass: String,
+        val userClass: String,
+    )
+
+    /**
+     * 确保符号就绪（同步，供后台线程调用）。缓存命中直接返回 true；
+     * 否则分阶段扫描并回调进度。返回是否就绪。
+     */
+    fun ensureReady(
+        context: Context,
+        onProgress: ((String) -> Unit)? = null,
+    ): Boolean {
+        val version = hostVersion(context)
+        if (readCache(context, version) != null) return true
+        onProgress?.invoke("正在准备扫描环境…")
+        if (!loadDexkit()) {
+            ModLog.w("dexkit 不可用，跳过符号扫描")
+            return false
+        }
+        onProgress?.invoke("正在解析抖音界面…")
+        val apkPath = context.applicationInfo.sourceDir ?: return false
+        onProgress?.invoke("正在定位会话符号…")
+        val scanned =
+            runCatching { scanDex(apkPath) }
+                .onFailure { ModLog.w("IM 混淆符号扫描失败：${it.message}") }
+                .getOrNull()
+        if (scanned == null) {
+            onProgress?.invoke("扫描未完成，稍后重试")
+            return false
+        }
+        writeCache(context, version, scanned)
+        onProgress?.invoke("扫描完成")
+        return true
+    }
+
+    /** 只查缓存，不扫描。供运行时 resolve 使用（扫描已由 ensureReady 前置完成）。 */
+    fun symbols(context: Context): Symbols? {
+        val version = hostVersion(context)
+        return readCache(context, version)
+    }
+
+    private fun hostVersion(context: Context): String =
+        runCatching {
+            val pi = context.packageManager.getPackageInfo(context.applicationInfo.packageName, 0)
+            "${pi.versionName}:${pi.longVersionCode}"
+        }.getOrDefault("unknown")
+
+    private fun cacheFile(context: Context): File = File(context.filesDir, CACHE_FILE)
+
+    private fun readCache(context: Context, version: String): Symbols? =
+        runCatching {
+            val file = cacheFile(context)
+            if (!file.isFile) return@runCatching null
+            val obj = JSONObject(file.readText())
+            if (obj.optString(KEY_VERSION) != version) return@runCatching null
+            val repo = obj.optString(KEY_REPO_CLASS)
+            val fetcher = obj.optString(KEY_FETCHER)
+            val request = obj.optString(KEY_REQUEST_CLASS)
+            val user = obj.optString(KEY_USER_CLASS)
+            if (repo.isBlank() || fetcher.isBlank() || request.isBlank() || user.isBlank()) {
+                return@runCatching null
+            }
+            Symbols(repo, fetcher, request, user)
+        }.getOrNull()
+
+    private fun writeCache(context: Context, version: String, s: Symbols) {
+        runCatching {
+            JSONObject()
+                .put(KEY_VERSION, version)
+                .put(KEY_REPO_CLASS, s.repoClass)
+                .put(KEY_FETCHER, s.fetcher)
+                .put(KEY_REQUEST_CLASS, s.requestClass)
+                .put(KEY_USER_CLASS, s.userClass)
+                .let { cacheFile(context).writeText(it.toString()) }
+            ModLog.i("IM 混淆符号已缓存（$version）")
+        }.onFailure { ModLog.w("IM 混淆符号缓存失败：${it.message}") }
+    }
+
+    /**
+     * 加载 dexkit（仅首次扫描时；缓存命中不会走到这里）。
+     *
+     * 关于复用：LSPosed 为每个模块分配独立的 classloader namespace，
+     * 即使别的模块已加载 libdexkit.so，本模块 loadLibrary 仍会加载自己那份
+     * （不同 namespace 无法共享 so 映射，强行 load 别人的路径会导致 JNI 注册错乱）。
+     * 这是框架隔离限制，无法在模块侧绕过；好在 DexKit 只在版本变化时扫描一次，
+     * 加载后 bridge 及时 close，常驻开销很小。
+     */
+    private fun loadDexkit(): Boolean {
+        if (dexkitLoaded) return true
+        dexkitLoaded =
+            runCatching { System.loadLibrary("dexkit") }
+                .onSuccess { ModLog.i("dexkit 已加载") }
+                .onFailure { ModLog.w("dexkit 加载失败：${it.message}") }
+                .isSuccess
+        return dexkitLoaded
+    }
+
+    private fun scanDex(apkPath: String): Symbols? =
+        DexKitBridge.create(apkPath)?.use { bridge ->
+            // 只按方法名 + 参数个数定位；请求参数类型是被混淆的 UserRequestParam（不是 String），
+            // 不能写死到 paramTypes。取回结果后再按第二参 Function1 / 返回 IMUser 过滤。
+            val results =
+                bridge.findMethod(
+                    FindMethod().matcher(
+                        MethodMatcher().apply {
+                            name = METHOD_NAME
+                            paramCount = 2
+                        },
+                    ),
+                )
+            val m =
+                results.firstOrNull { cand ->
+                    val params = cand.paramTypeNames.orEmpty()
+                    val secondOk = params.size >= 2 && params[1] == FUNCTION1
+                    val returnOk = (cand.returnTypeName ?: "").contains(IM_USER_KEY)
+                    secondOk && returnOk
+                } ?: return@use null
+            val request = m.paramTypeNames?.firstOrNull() ?: return@use null
+            Symbols(
+                repoClass = m.declaredClassName ?: m.className ?: return@use null,
+                fetcher = m.name ?: return@use null,
+                requestClass = request,
+                userClass = m.returnTypeName ?: return@use null,
+            )
+        }
+}

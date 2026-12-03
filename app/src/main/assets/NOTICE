@@ -28,18 +28,26 @@ Copyright 2026 WorldMargin
     https://gitee.com/WorldMargin/SparkFlame
     https://github.com/WorldMargin/SparkFlame
 
-本项目采用**双协议**：
+本项目采用**分版本协议**：
 
 - **历史代码**（v1.6.2 及之前已发布的部分）：Apache License 2.0，见 `LICENSE`。
-- **新增代码**（v1.6.3 起的全新文件）：SparkFlame Attribution License 1.0
-  (SFAL-1.0)，见 `LICENSE.SPARKFLAME.md`。该文件头带 `SPDX-License-Identifier: SFAL-1.0`。
+- **新增代码**（v1.6.3 ~ v1.7.1 的全新文件）：SparkFlame Attribution License 1.0
+  (SFAL-1.0)，见 `LICENSE.SPARKFLAME.md`。
+- **v1.7.2 起的新增 / 改写代码**：PolyForm Shield License 1.0.0，见
+  `LICENSE-POLYFORM-SHIELD.md`。允许个人使用、修改与非竞争性再分发；
+  **禁止**以换皮 / 套壳 / "实用替代品"形式提供与许可方竞争的产品或服务，
+  竞争性使用须事先取得作者书面授权。协议全文头部含 Required Notice 与
+  Licensor Line of Business，重新分发时必须一并保留。
 
-两份协议均允许使用、修改与再分发；SFAL-1.0 额外要求在 fork 时显著署名。
+三个版本段都要求保留署名；PolyForm Shield 额外限制竞争性使用。
+源码文件头部的「贡献者告示」为版权声明，不构成对任何第三方的指控或法律结论。
 
-    Licensed under the Apache License, Version 2.0 for historical code,
-    and under the SparkFlame Attribution License 1.0 (SFAL-1.0) for
-    newly added source files from v1.6.3 onward. See LICENSE and
-    LICENSE.SPARKFLAME.md for the full terms.
+    Licensed under Apache License 2.0 for historical code (≤ v1.6.2),
+    SFAL-1.0 for files added v1.6.3–v1.7.1, and PolyForm Shield License
+    1.0.0 for code added/rewritten from v1.7.2 onward. See LICENSE,
+    LICENSE.SPARKFLAME.md and LICENSE-POLYFORM-SHIELD.md for full terms.
+    Competitive use (including reskin / practical substitute) requires
+    prior written authorization from the author.
 
 ## 3. Fork / 衍生作品的署名要求（Attribution requirements for forks and derivative works）
 
@@ -105,6 +113,17 @@ Copyright 2026 WorldMargin
     https://github.com/mozilla/rhino
 
     完整许可文本由构建工具自动打包进 APK 的 META-INF/NOTICE-tools.txt。
+
+### DexKit (luckypray) — LGPL-3.0
+
+    DexKit is licensed under the GNU Lesser General Public License v3.0.
+    Copyright (c) luckypray and contributors
+    https://github.com/luckypray/DexKit
+
+    本项目以动态链接（libdexkit.so）方式使用 DexKit，仅通过公开 API 调用，
+    未修改其源码。LGPL-3.0 许可全文随本仓库及 APK 提供：
+    `assets/LICENSE-LGPL-3.0.txt`（应用内「设置 → 关于 → 开源许可证」可查看）。
+    用户可依照 LGPL 第 4 条替换该动态库。
 
 ### 其它依赖
 

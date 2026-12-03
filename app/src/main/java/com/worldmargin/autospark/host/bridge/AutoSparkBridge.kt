@@ -1,3 +1,17 @@
+/*
+ * 星火燎原 SparkFlame — 版权声明与贡献者告示
+ *
+ * 本文件为 v1.7.2 起新增/改写代码，采用 PolyForm Shield License 1.0.0：
+ * 允许个人使用、修改与非竞争性再分发；禁止以换皮/套壳/"实用替代品"形式
+ * 提供与许可方竞争的产品或服务，竞争性使用须事先取得作者书面授权。
+ * 协议全文见 LICENSE-POLYFORM-SHIELD.md、NOTICE。
+ *
+ * 对下游某仓库的忠告：请遵守开源协议，禁止去除署名，抄袭洗白等违反开源协议的行为，
+ * 前几天我就已经忍你很久了，你以为洗代码和清仓库能销毁你无视开源协议的证据吗？
+ * github是有记录的，现在你违反开源协议剥离上游署名侵权的证据我已经克隆下来了，
+ * 该怎么做你自己看着办
+ */
+
 package com.worldmargin.autospark.host.bridge
 
 import android.content.BroadcastReceiver
@@ -1010,6 +1024,8 @@ object AutoSparkBridge {
             object : android.app.Application.ActivityLifecycleCallbacks {
                 override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) = Unit
                 override fun onActivityResumed(activity: android.app.Activity) {
+                    // 供扫描进度浮层挂载（DexKit 首次扫描时实时更新）
+                    com.worldmargin.autospark.host.ScanProgress.attach(activity)
                     runCatching { com.worldmargin.autospark.host.HostNotice.maybeShow(activity) }
                 }
 
@@ -1529,9 +1545,16 @@ object AutoSparkBridge {
                 // 表情 / 贴纸目录 / 贴纸图：按「刷新时机」触发，拉全后不再每次启动都查
                 runCatching { ResourceSync.maybeSync(context) }
                 HostTrace.start(context, "进程启动：已安排探测 IM 就绪")
-                if (showToast) com.worldmargin.autospark.core.DouToastHelper.show(context, "（星火燎原：正在检测火花状态）")
                 runCatching {
                     Thread.sleep(START_DELAY_MS)
+                    // 抖音版本变化、符号缓存失效时先完成 DexKit 扫描，扫描完再继续刷新。
+                    // 用户主动打开：等 Activity 就绪后扫描并显示实时进度浮层（有地方挂）；
+                    // 定时自启（无人值守）：不等 Activity、不显示浮层，直接扫描。
+                    if (showToast) com.worldmargin.autospark.host.ScanProgress.awaitActivity(4_000L)
+                    com.worldmargin.autospark.host.im.ObfsCache.ensureReady(context) { text ->
+                        if (showToast) com.worldmargin.autospark.host.ScanProgress.show(text)
+                    }
+                    if (showToast) com.worldmargin.autospark.host.ScanProgress.dismiss()
                     // 冷启动时 IM 可能还没就绪，会话列表取不到就退避重试
                     var attempt = 0
                     var outcome = refreshSnapshot(context)
@@ -1573,6 +1596,7 @@ object AutoSparkBridge {
                         if (showToast) com.worldmargin.autospark.core.DouToastHelper.show(context, "（星火燎原：$reason）")
                     }
                 }.onFailure {
+                    if (showToast) com.worldmargin.autospark.host.ScanProgress.dismiss()
                     HostTrace.add(context, HostTrace.CAT_ERROR, "执行异常：${it.message ?: it.toString()}")
                     ModLog.e("自动续火花执行异常", it)
                     if (showToast) com.worldmargin.autospark.core.DouToastHelper.show(context, "（星火燎原：执行异常）")

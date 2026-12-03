@@ -153,8 +153,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // 固定版本号：历史压缩后提交数会变小，不能再拿它当 versionCode（会触发降级安装失败）
-        versionCode = 11115
-        versionName = "v1.7.1"
+        versionCode = 11116
+        versionName = "v1.8.0"
 
         // 模块标识一律通过 BuildConfig 注入，源码里不写死
         buildConfigField("String", "MODULE_PACKAGE", "\"$modulePackage\"")
@@ -220,6 +220,9 @@ android {
         resources {
             merges += "META-INF/xposed/*"
         }
+        // 不设 useLegacyPackaging：minSdk 26 下默认解压 so 到 nativeLibraryDir，
+        // libsparkfile.so / libdexkit.so 都能正常 loadLibrary。
+        // 曾设 useLegacyPackaging=true 导致宿主侧 libsparkfile.so 加载失败→签名校验不通过→模块不注入。
     }
 
     lint {
@@ -232,6 +235,8 @@ dependencies {
     compileOnly(libs.libxposed.api)
     implementation(libs.rhino)
     implementation(libs.webkit)
+    // 宿主侧按特征定位被混淆的 IM 类/方法/字段（DexKit 2.x，约 0.3MB/ABI）
+    implementation(libs.dexkit)
 }
 
 /**

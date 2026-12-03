@@ -1,6 +1,21 @@
+/*
+ * 星火燎原 SparkFlame — 版权声明与贡献者告示
+ *
+ * 本文件为 v1.7.2 起新增/改写代码，采用 PolyForm Shield License 1.0.0：
+ * 允许个人使用、修改与非竞争性再分发；禁止以换皮/套壳/"实用替代品"形式
+ * 提供与许可方竞争的产品或服务，竞争性使用须事先取得作者书面授权。
+ * 协议全文见 LICENSE-POLYFORM-SHIELD.md、NOTICE。
+ *
+ * 对下游某仓库的忠告：请遵守开源协议，禁止去除署名，抄袭洗白等违反开源协议的行为，
+ * 前几天我就已经忍你很久了，你以为洗代码和清仓库能销毁你无视开源协议的证据吗？
+ * github是有记录的，现在你违反开源协议剥离上游署名侵权的证据我已经克隆下来了，
+ * 该怎么做你自己看着办
+ */
+
 package com.worldmargin.autospark.host.im
 
 import com.worldmargin.autospark.core.HostRuntime
+import com.worldmargin.autospark.core.ModLog
 import com.worldmargin.autospark.core.Reflect
 import com.worldmargin.autospark.host.account.AccountBridge
 import org.json.JSONArray
@@ -341,6 +356,7 @@ private object ImUserBridge {
     private class Handles(
         val repositories: List<Any>,
         val fetchers: List<Method>,
+        val syncFetchers: List<Method>,
         val requestClass: Class<*>,
         val uidFields: List<Field>,
         val sceneField: Field?,
@@ -357,7 +373,9 @@ private object ImUserBridge {
     fun resolve(uid: String): Info? {
         if (uid.isBlank()) return null
         cache[uid]?.let { return it }
-        val h = handles() ?: return null
+        val h = handles() ?: run {
+            return null
+        }
         // uid 字段名被混淆过：按「先 UID_FIELD、再其余 String 字段」逐个试，每次都校验返回的 uid
         for (field in h.uidFields) {
             fetch(h, uid, field)?.let {
@@ -374,35 +392,67 @@ private object ImUserBridge {
         uid: String,
         uidField: Field,
     ): Info? {
-        for (fetcher in h.fetchers) {
-            for (repository in h.repositories) {
-                val request =
-                    runCatching {
-                        h.requestClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
-                    }.getOrNull() ?: continue
-                runCatching { uidField.set(request, uid) }
-                h.sceneField?.let { field ->
-                    field.type.enumConstants?.firstOrNull { (it as Enum<*>).name == SCENE }?.let { scene ->
-                        runCatching { field.set(request, scene) }
-                    }
+        // 静态方法（抖音 41.4.0 的 getUser 是 static）：无需实例，null 调用即可。
+        // 非静态方法才遍历仓库实例。
+        val targets =
+            if (h.fetchers.any { java.lang.reflect.Modifier.isStatic(it.modifiers) }) {
+                h.fetchers.map { it to null }
+            } else {
+                h.repositories.flatMap { repo -> h.fetchers.map { it to repo } }
+            }
+        for ((fetcher, repository) in targets) {
+            // 抖音 41.4.0 的 UserRequestParam 运行时无可见构造函数（ctors=[]），
+            // 用 Unsafe.allocateInstance 直接分配（字段均为 public，随后逐个 set）。
+            val request = newRequest(h.requestClass) ?: continue
+            runCatching { uidField.set(request, uid) }
+            h.sceneField?.let { field ->
+                field.type.enumConstants?.firstOrNull { (it as Enum<*>).name == SCENE }?.let { scene ->
+                    runCatching { field.set(request, scene) }
                 }
-                val user = call(fetcher, repository, request) ?: continue
-                val gotUid = h.getUid?.let { runCatching { it.invoke(user) as? String }.getOrNull() }
-                if (!gotUid.isNullOrBlank() && gotUid != uid) continue
-                val nickname = Reflect.getter(user, "getNickname") as? String ?: ""
-                val remark = Reflect.getter(user, "getRemarkName") as? String ?: ""
-                val avatar = avatarOf(user)
-                if (nickname.isBlank() && remark.isBlank() && avatar.isBlank()) continue
-                return Info(nickname, remark, avatar)
+            }
+            // 主路径：getUser(UserRequestParam, Function1) 的返回值 / 回调
+            call(fetcher, repository, request)?.let { user ->
+                infoOf(h, user, uid)?.let { return it }
+            }
+            // 兜底：41.4.0 的 getUser 回调不触发，改试同步单参方法。
+            // 这类方法有 7 个（LJJI/LJJII…），语义不同——必须逐个试并逐个校验，
+            // 不能只取第一个（版本一变第一个的语义就可能换掉）。
+            for (sync in h.syncFetchers) {
+                val user = runCatching { sync.invoke(null, request) }.getOrNull() ?: continue
+                infoOf(h, user, uid)?.let { return it }
             }
         }
         return null
     }
 
+    /** 从 IMUser 提取资料；uid 不匹配或全空都判失败，供主路径与同步兜底共用。 */
+    private fun infoOf(h: Handles, user: Any, uid: String): Info? {
+        val gotUid = h.getUid?.let { runCatching { it.invoke(user) as? String }.getOrNull() }
+        if (!gotUid.isNullOrBlank() && gotUid != uid) return null
+        val nickname = Reflect.getter(user, "getNickname") as? String ?: ""
+        val remark = Reflect.getter(user, "getRemarkName") as? String ?: ""
+        val avatar = avatarOf(user)
+        if (nickname.isBlank() && remark.isBlank() && avatar.isBlank()) return null
+        return Info(nickname, remark, avatar)
+    }
+
+    /** 构造请求对象：优先无参构造，失败用 Unsafe.allocateInstance 绕过（字段随后反射 set）。 */
+    private fun newRequest(requestClass: Class<*>): Any? {
+        runCatching { requestClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance() }
+            .getOrNull()?.let { return it }
+        return runCatching {
+            val unsafeClass = Class.forName("sun.misc.Unsafe")
+            val theUnsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+            val allocate =
+                unsafeClass.getMethod("allocateInstance", Class::class.java).apply { isAccessible = true }
+            allocate.invoke(theUnsafe, requestClass)
+        }.getOrNull()
+    }
+
     /** 调一次请求方法：返回值与回调结果两条路都认。 */
     private fun call(
         fetcher: Method,
-        repository: Any,
+        repository: Any?,
         request: Any,
     ): Any? {
         val function1 =
@@ -463,24 +513,57 @@ private object ImUserBridge {
 
     private fun build(): Handles {
         val classLoader = HostRuntime.requireClassLoader()
-        val repoClass = Class.forName(REPO, false, classLoader)
+        val app = HostRuntime.requireContext()
+        // 优先用 DexKit 按特征定位的符号（按版本缓存）；失败则降级到已知硬编码常量。
+        val symbols =
+            runCatching { ObfsCache.symbols(app) }
+                .onFailure { ModLog.w("ObfsCache 不可用，降级硬编码：${it.message}") }
+                .getOrNull()
+        val repoName = symbols?.repoClass ?: REPO
+        val userName = symbols?.userClass ?: IM_USER
+
+        val repoClass = Class.forName(repoName, false, classLoader)
+        // 实例获取：Kotlin object 用 INSTANCE；抖音 41.4.0 单例字段被混淆成 LIZ（类型=自身），
+        // 也兼容无实例（方法为 static 时 fetch 会用 null 调用）。
         val repositories =
             buildList {
                 runCatching { repoClass.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null) }
                     .getOrNull()?.let { add(it) }
+                // 类型等于自身的 public static final 字段就是被混淆的单例（如 LIZ）
+                repoClass.declaredFields.firstOrNull { field ->
+                    java.lang.reflect.Modifier.isStatic(field.modifiers) && field.type == repoClass
+                }?.let { field ->
+                    runCatching { field.apply { isAccessible = true }.get(null) }.getOrNull()?.let { add(it) }
+                }
                 runCatching { repoClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance() }
                     .getOrNull()?.let { add(it) }
             }
-        if (repositories.isEmpty()) error("IMUserRepository 实例获取失败")
 
-        // 请求方法：返回 IMUser、「(请求参数, Kotlin 回调)」两参
-        val userClass = Class.forName(IM_USER, false, classLoader)
-        val fetchers =
+        // 请求方法：返回 IMUser、两参、第二参 Function1；有 DexKit 符号时优先按方法名取。
+        val userClass = Class.forName(userName, false, classLoader)
+        val allFetchers =
             repoClass.declaredMethods.filter {
-                it.returnType.name == IM_USER && it.parameterCount == 2 && it.parameterTypes[1].name == FUNCTION1
+                it.returnType.name == userName && it.parameterCount == 2 && it.parameterTypes[1].name == FUNCTION1
+            }
+        val fetchers =
+            if (symbols != null) {
+                val named = allFetchers.filter { it.name == symbols.fetcher }
+                if (named.isNotEmpty()) named else allFetchers
+            } else {
+                allFetchers
             }
         if (fetchers.isEmpty()) error("IMUserRepository 未找到 (请求, 回调) 形式的查询方法")
-        val requestClass = fetchers.first().parameterTypes[0]
+        // 有 static 方法就不需要实例；否则必须有仓库实例
+        if (repositories.isEmpty() && fetchers.none { java.lang.reflect.Modifier.isStatic(it.modifiers) }) {
+            error("IMUserRepository 实例获取失败")
+        }
+        val requestClass =
+            if (symbols != null) {
+                runCatching { Class.forName(symbols.requestClass, false, classLoader) }.getOrNull()
+                    ?: fetchers.first().parameterTypes[0]
+            } else {
+                fetchers.first().parameterTypes[0]
+            }
 
         val fields = Reflect.fieldsOf(requestClass).values.toList()
         val uidFields =
@@ -491,9 +574,19 @@ private object ImUserBridge {
                 field.type.isEnum && field.type.enumConstants?.any { (it as Enum<*>).name == SCENE } == true
             }
 
+        // 同步单参方法（如 LJJI/LJJII：请求参数 -> IMUser），Function1 回调不触发时兜底
+        val syncFetchers =
+            repoClass.declaredMethods.filter {
+                java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                    it.parameterCount == 1 &&
+                    it.parameterTypes[0] == requestClass &&
+                    it.returnType.name == userName
+            }
+
         return Handles(
             repositories = repositories,
             fetchers = fetchers,
+            syncFetchers = syncFetchers,
             requestClass = requestClass,
             uidFields = uidFields,
             sceneField = sceneField,

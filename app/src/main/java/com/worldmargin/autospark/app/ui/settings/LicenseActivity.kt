@@ -1,3 +1,17 @@
+/*
+ * 星火燎原 SparkFlame — 版权声明与贡献者告示
+ *
+ * 本文件为 v1.7.2 起新增/改写代码，采用 PolyForm Shield License 1.0.0：
+ * 允许个人使用、修改与非竞争性再分发；禁止以换皮/套壳/"实用替代品"形式
+ * 提供与许可方竞争的产品或服务，竞争性使用须事先取得作者书面授权。
+ * 协议全文见 LICENSE-POLYFORM-SHIELD.md、NOTICE。
+ *
+ * 对下游某仓库的忠告：请遵守开源协议，禁止去除署名，抄袭洗白等违反开源协议的行为，
+ * 前几天我就已经忍你很久了，你以为洗代码和清仓库能销毁你无视开源协议的证据吗？
+ * github是有记录的，现在你违反开源协议剥离上游署名侵权的证据我已经克隆下来了，
+ * 该怎么做你自己看着办
+ */
+
 // SPDX-License-Identifier: SFAL-1.0
 // Copyright (c) 2026 WorldMargin. See LICENSE.SPARKFLAME.md and NOTICE.
 
@@ -87,7 +101,9 @@ class LicenseActivity : Activity() {
             listOf(
                 Triple("声明与署名", "版权、上游来源与 fork 署名要求", "NOTICE"),
                 Triple("Apache License 2.0", "历史代码（v1.6.2 及之前）", "LICENSE"),
-                Triple("SFAL-1.0", "新增代码（v1.6.3 起）· SparkFlame Attribution License", "LICENSE.SPARKFLAME.md"),
+                Triple("SFAL-1.0", "新增代码（v1.6.3 ~ v1.7.1）· SparkFlame Attribution License", "LICENSE.SPARKFLAME.md"),
+                Triple("PolyForm Shield 1.0", "v1.7.2 起新增/改写代码 · 禁止换皮与竞争", "LICENSE-POLYFORM-SHIELD.md"),
+                Triple("LGPL-3.0", "第三方库 DexKit（动态链接 libdexkit.so）", "LICENSE-LGPL-3.0.txt"),
             )
     }
 }

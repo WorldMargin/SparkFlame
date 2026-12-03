@@ -1,3 +1,17 @@
+/*
+ * 星火燎原 SparkFlame — 版权声明与贡献者告示
+ *
+ * 本文件为 v1.7.2 起新增/改写代码，采用 PolyForm Shield License 1.0.0：
+ * 允许个人使用、修改与非竞争性再分发；禁止以换皮/套壳/"实用替代品"形式
+ * 提供与许可方竞争的产品或服务，竞争性使用须事先取得作者书面授权。
+ * 协议全文见 LICENSE-POLYFORM-SHIELD.md、NOTICE。
+ *
+ * 对下游某仓库的忠告：请遵守开源协议，禁止去除署名，抄袭洗白等违反开源协议的行为，
+ * 前几天我就已经忍你很久了，你以为洗代码和清仓库能销毁你无视开源协议的证据吗？
+ * github是有记录的，现在你违反开源协议剥离上游署名侵权的证据我已经克隆下来了，
+ * 该怎么做你自己看着办
+ */
+
 package com.worldmargin.autospark.host.im
 
 import android.content.Context
@@ -18,14 +32,18 @@ import java.security.MessageDigest
  * 2. 内容变更自动跟上 —— 每次刷新都推，抖音缓存更新后文件字节就变了；
  * 3. 找不到缓存的（抖音还没加载过）跳过，等下次刷新。
  *
- * 抖音缓存目录：`files/tc_effect/aweme/720x720/aweme-avatar/<url 末段>.jpeg`，
- * 文件名就是头像 URL 的最后一段，实测一一对应。
+ * 抖音缓存目录：`files/tc_effect/aweme/{720x720,100x100}/aweme-avatar/<url 末段>.jpeg`，
+ * 两个尺寸目录都可能命中，优先大图。文件名就是头像 URL 的最后一段。
  *
  * key 规则与模块 AvatarLoader.fileName 一致：uid 的 UTF-8 MD5 十六进制。
  */
 object AvatarCache {
-    /** 抖音头像缓存目录（相对其 files 目录）。 */
-    private const val DOUYIN_AVATAR_DIR = "tc_effect/aweme/720x720/aweme-avatar"
+    /** 抖音头像缓存目录（相对其 files 目录）。720x720 优先，100x100 兜底。 */
+    private val DOUYIN_AVATAR_DIRS =
+        listOf(
+            "tc_effect/aweme/720x720/aweme-avatar",
+            "tc_effect/aweme/100x100/aweme-avatar",
+        )
 
     /** 单次 IPC 的图片总量上限，避免撞 binder 的 1MB transaction 限制。 */
     private const val BATCH_BYTES = 200 * 1024
@@ -44,22 +62,28 @@ object AvatarCache {
         if (items.isEmpty()) return 0
 
         // 抖音的 files 目录：宿主进程跑在抖音内，applicationInfo 就是抖音的
-        val source =
-            runCatching { File(context.applicationInfo.dataDir, "files/$DOUYIN_AVATAR_DIR") }
-                .getOrNull() ?: return 0
-        if (!source.isDirectory) return 0
+        val filesDir = context.applicationInfo.dataDir?.let { File(it, "files") } ?: return 0
+        // 两个缓存目录都可能命中：720x720 优先，找不到再试 100x100（小图也比没有强）
+        val sources = DOUYIN_AVATAR_DIRS.map { File(filesDir, it) }.filter { it.isDirectory }
+        if (sources.isEmpty()) return 0
 
         var pushed = 0
         var batch = Bundle()
         var batchBytes = 0
         for ((uid, url) in items) {
             if (uid.isBlank() || url.isBlank()) continue
-            // 末段可能带查询参数（?from=...），先去掉再匹配磁盘文件名
+            // 末段可能带查询参数（?from=...），先去掉。抖音 41.4.0 的 URL 后缀变成 .heic，
+            // 但磁盘缓存仍是 .jpeg（URL 后缀与实际编码无关），所以去掉扩展名后统一按 .jpeg 找，
+            // 同时保留原名/heic 作为候选，兼容不同版本。
             val name =
                 url.trim().substringAfterLast('/').substringBefore('?').takeIf { it.isNotBlank() }
                     ?: continue
-            val file = File(source, if (name.endsWith(".jpeg") || name.endsWith(".jpg")) name else "$name.jpeg")
-            if (!file.isFile) continue
+            val stem = name.substringBeforeLast('.', name)
+            val candidates = listOf(name, "$stem.jpeg", "$stem.jpg", "$stem.heic").distinct()
+            val file =
+                sources
+                    .flatMap { dir -> candidates.map { File(dir, it) } }
+                    .firstOrNull { it.isFile } ?: continue
             val bytes = runCatching { file.readBytes() }.getOrNull() ?: continue
             if (bytes.isEmpty() || bytes.size > 512 * 1024) continue
             batch.putByteArray(keyOf(uid), bytes)

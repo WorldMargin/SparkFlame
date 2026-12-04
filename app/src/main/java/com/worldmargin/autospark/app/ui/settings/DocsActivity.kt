@@ -11,6 +11,7 @@ import android.webkit.WebView
 import android.widget.LinearLayout
 import android.widget.Toast
 import com.worldmargin.autospark.app.config.ConfigStore
+import com.worldmargin.autospark.app.config.SigStore
 import com.worldmargin.autospark.app.ui.common.UiKit.COLOR_DIM
 import com.worldmargin.autospark.app.ui.common.UiKit.button
 import com.worldmargin.autospark.app.ui.common.UiKit.column
@@ -78,7 +79,7 @@ class DocsActivity : Activity() {
 
     /** 引导用：复制 / 导出 / 分享任一动作都算「把文档交给 AI」。 */
     private fun markShared() {
-        runCatching { ConfigStore.update(this) { it.copy(guideShared = true) } }
+        SigStore.markGuideShared(this)
     }
 
     /** 走系统的「新建文件」流程导出 Markdown，方便传给 AI 或存到电脑上。 */

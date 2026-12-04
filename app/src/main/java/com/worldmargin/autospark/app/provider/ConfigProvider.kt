@@ -9,6 +9,7 @@ import android.os.Bundle
 import com.worldmargin.autospark.BuildConfig
 import com.worldmargin.autospark.app.config.ConfigCodec
 import com.worldmargin.autospark.app.config.ConfigStore
+import com.worldmargin.autospark.app.config.HostProfile
 import com.worldmargin.autospark.app.config.SigStore
 import com.worldmargin.autospark.core.AuthGate
 
@@ -46,6 +47,23 @@ object ConfigContract {
     const val KEY_PAYLOAD = "payload"
     const val KEY_BYTES = "bytes"
     const val KEY_OFFSET = "offset"
+
+    /**
+     * 抖音进程 → 模块进程：配置读写 RPC（显式广播 + [android.os.ResultReceiver] 回传）。
+     *
+     * 显式广播不受 package visibility 限制，play 版抖音没有 QUERY_ALL_PACKAGES 也能找到模块；
+     * 回执走 ResultReceiver 的 binder token，同样不需要互相可见。
+     */
+    const val ACTION_RPC = "com.worldmargin.autospark.action.RPC"
+
+    /** [ACTION_RPC] 的 extra：方法名 / 字符串参数 / 原 extras / 回执 receiver。 */
+    const val KEY_METHOD = "method"
+    const val KEY_ARG = "arg"
+    const val KEY_EXTRAS = "extras"
+    const val KEY_RECEIVER = "receiver"
+
+    /** 广播 RPC 的发送方包名：宿主自己报上来源，用于配置分档（uid 反查不可靠时的主依据）。 */
+    const val KEY_SOURCE_PACKAGE = "source_package"
 
     /** 管理界面 → 抖音进程：请求刷新会话快照。 */
     const val ACTION_REFRESH_SNAPSHOT = "com.worldmargin.autospark.action.REFRESH_SNAPSHOT"
@@ -165,10 +183,77 @@ class ConfigProvider : ContentProvider() {
         arg: String?,
         extras: Bundle?,
     ): Bundle {
-        val context = context ?: return Bundle().apply { putBoolean(ConfigContract.KEY_OK, false) }
+        // 保留原有保护：provider 尚未 attach 时不分发，免得 NPE 变成调用方崩溃
+        if (context == null) return Bundle().apply { putBoolean(ConfigContract.KEY_OK, false) }
+        return ConfigOps.call(context!!, method, arg, extras)
+    }
+
+    override fun query(
+        uri: Uri,
+        projection: Array<out String>?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+        sortOrder: String?,
+    ): Cursor? = null
+
+    override fun getType(uri: Uri): String? = null
+
+    override fun insert(
+        uri: Uri,
+        values: ContentValues?,
+    ): Uri? = null
+
+    override fun delete(
+        uri: Uri,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+    ): Int = 0
+
+    override fun update(
+        uri: Uri,
+        values: ContentValues?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+    ): Int = 0
+}
+
+/**
+ * 配置读写的具体分发逻辑。原先在 [ConfigProvider.call] 里，
+ * 现在广播接收器（见 ConfigRpcReceiver）也直接复用同一份实现，保证两条通道语义一致。
+ */
+object ConfigOps {
+    /**
+     * 广播路径拿不到发送方 uid（API < 29，或 getSentFromUid 返回 INVALID_UID）
+     * 时用这个哨兵值表示「未知」；授权查询遇到它直接拒绝，不把本进程 uid 当成调用方。
+     */
+    const val CALLER_UID_UNKNOWN = -1
+
+    /**
+     * [callerUid] 不传（ContentProvider 路径）时仍用 [android.os.Binder.getCallingUid]；
+     * 广播路径要把发送方 uid 传进来，拿不到就传 [CALLER_UID_UNKNOWN]。
+     */
+    fun call(
+        context: Context,
+        method: String,
+        arg: String?,
+        extras: Bundle?,
+        callerUid: Int? = null,
+        sourcePackage: String? = null,
+    ): Bundle {
+        // 一次性清理分档前的旧 emoji/sticker 目录（与 public 内容完全相同，纯重复占用）
+        cleanupLegacyResourceDirs(context)
+        val effectiveUid = callerUid ?: android.os.Binder.getCallingUid()
+        // 分档首选发送方自报的包名（广播路径 uid 反查在部分 ROM 上不可靠，会误落 default 档）；
+        // 没有包名时再退回 uid 反查。同进程直连时不传包名，按 default 处理。
+        val profile =
+            if (sourcePackage != null && HostProfile.isHostPackage(sourcePackage)) {
+                HostProfile.fromPackage(sourcePackage)
+            } else {
+                HostProfile.fromCallerUid(context, effectiveUid)
+            }
         return when (method) {
             ConfigContract.METHOD_READ -> {
-                val json = ConfigCodec.encode(ConfigStore.load(context))
+                val json = ConfigCodec.encode(ConfigStore.load(context, profile))
                 Bundle().apply {
                     putBoolean(ConfigContract.KEY_OK, true)
                     putString(ConfigContract.KEY_JSON, json)
@@ -180,7 +265,7 @@ class ConfigProvider : ContentProvider() {
                 if (json == null) {
                     Bundle().apply { putBoolean(ConfigContract.KEY_OK, false) }
                 } else {
-                    ConfigStore.save(context, ConfigCodec.decode(json))
+                    ConfigStore.save(context, ConfigCodec.decode(json), profile)
                     Bundle().apply { putBoolean(ConfigContract.KEY_OK, true) }
                 }
             }
@@ -190,9 +275,9 @@ class ConfigProvider : ContentProvider() {
                 if (arg == null || day == null) {
                     Bundle().apply { putBoolean(ConfigContract.KEY_OK, false) }
                 } else {
-                    ConfigStore.update(context) { config ->
+                    ConfigStore.update(context, block = { config ->
                         config.copy(sentDays = config.sentDays + (arg to day))
-                    }
+                    }, profile = profile)
                     Bundle().apply { putBoolean(ConfigContract.KEY_OK, true) }
                 }
             }
@@ -205,7 +290,7 @@ class ConfigProvider : ContentProvider() {
                     val snapshots = ConfigCodec.decode("""{"snapshots":$json}""").snapshots
                     val now = System.currentTimeMillis()
                     // 合并而不是整份替换：IM 分批吐会话，一次扫描只更新扫到的，没扫到的先留着
-                    ConfigStore.update(context) { config -> config.mergeSnapshots(snapshots, now) }
+                    ConfigStore.update(context, block = { config -> config.mergeSnapshots(snapshots, now) }, profile = profile)
                     Bundle().apply { putBoolean(ConfigContract.KEY_OK, true) }
                 }
             }
@@ -216,14 +301,14 @@ class ConfigProvider : ContentProvider() {
                 if (text == null) {
                     Bundle().apply { putBoolean(ConfigContract.KEY_OK, false) }
                 } else {
-                    ConfigStore.update(context) { config -> config.copy(hostNote = text, hostNoteAt = at) }
+                    ConfigStore.update(context, block = { config -> config.copy(hostNote = text, hostNoteAt = at) }, profile = profile)
                     Bundle().apply { putBoolean(ConfigContract.KEY_OK, true) }
                 }
             }
 
             ConfigContract.METHOD_PRUNE -> {
                 val now = extras?.getLong(ConfigContract.KEY_TIME) ?: System.currentTimeMillis()
-                ConfigStore.update(context) { config -> config.pruneTemplates(now) }
+                ConfigStore.update(context, block = { config -> config.pruneTemplates(now) }, profile = profile)
                 Bundle().apply { putBoolean(ConfigContract.KEY_OK, true) }
             }
 
@@ -233,12 +318,12 @@ class ConfigProvider : ContentProvider() {
                     Bundle().apply { putBoolean(ConfigContract.KEY_OK, false) }
                 } else {
                     runCatching {
-                        java.io.File(context.filesDir, "sticker_catalog.json").writeText(json)
+                        profileDir(context, profile, "sticker_catalog.json").writeText(json)
                         val meta = org.json.JSONObject()
                         meta.put("moduleVersion", extras.getString("moduleVersion") ?: "")
                         meta.put("douyinVersion", extras.getString("douyinVersion") ?: "")
                         meta.put("at", extras.getLong("at", System.currentTimeMillis()))
-                        java.io.File(context.filesDir, "sticker_meta.json").writeText(meta.toString())
+                        profileDir(context, profile, "sticker_meta.json").writeText(meta.toString())
                     }
                     Bundle().apply { putBoolean(ConfigContract.KEY_OK, true) }
                 }
@@ -249,7 +334,7 @@ class ConfigProvider : ContentProvider() {
                 when (ex?.getString(ConfigContract.KEY_OP)) {
                     ConfigContract.OP_PUT -> {
                         val images = ex.getBundle(ConfigContract.KEY_IMAGES)
-                        val ok = images != null && writeStickerImages(context, images)
+                        val ok = images != null && writeStickerImages(context, images, profile)
                         Bundle().apply { putBoolean(ConfigContract.KEY_OK, ok) }
                     }
 
@@ -257,12 +342,12 @@ class ConfigProvider : ContentProvider() {
                         val version = ex.getString(ConfigContract.KEY_VERSION)
                         val keys = ex.getStringArrayList(ConfigContract.KEY_KEYS).orEmpty()
                         val count = ex.getInt(ConfigContract.KEY_COUNT, 0)
-                        val ok = !version.isNullOrBlank() && commitStickerAssets(context, version, count, keys)
+                        val ok = !version.isNullOrBlank() && commitStickerAssets(context, version, count, keys, profile)
                         Bundle().apply { putBoolean(ConfigContract.KEY_OK, ok) }
                     }
 
                     else -> {
-                        val index = stickerIndex(context)
+                        val index = stickerIndex(context, profile)
                         Bundle().apply {
                             putBoolean(ConfigContract.KEY_OK, true)
                             putString(ConfigContract.KEY_VERSION, index?.optString("version"))
@@ -273,7 +358,7 @@ class ConfigProvider : ContentProvider() {
             }
 
             ConfigContract.METHOD_EMOJI_VERSION -> {
-                val version = emojiVersion(context)
+                val version = emojiVersion(context, profile)
                 Bundle().apply {
                     putBoolean(ConfigContract.KEY_OK, true)
                     putString(ConfigContract.KEY_VERSION, version)
@@ -282,7 +367,7 @@ class ConfigProvider : ContentProvider() {
 
             ConfigContract.METHOD_PUT_AVATARS -> {
                 val images = extras?.getBundle(ConfigContract.KEY_IMAGES)
-                val ok = images != null && writeAvatars(context, images)
+                val ok = images != null && writeAvatars(context, images, profile)
                 Bundle().apply { putBoolean(ConfigContract.KEY_OK, ok) }
             }
 
@@ -295,20 +380,21 @@ class ConfigProvider : ContentProvider() {
                 if (version.isNullOrBlank() || bytes == null || index < 0 || total <= 0 || offset < 0) {
                     Bundle().apply { putBoolean(ConfigContract.KEY_OK, false) }
                 } else {
-                    val ok = putEmojiChunk(context, version, index, total, offset, bytes)
+                    val ok = putEmojiChunk(context, version, index, total, offset, bytes, profile)
                     Bundle().apply { putBoolean(ConfigContract.KEY_OK, ok) }
                 }
             }
 
             ConfigContract.METHOD_TOUCH_HOST -> {
                 val at = extras?.getLong(ConfigContract.KEY_TIME) ?: System.currentTimeMillis()
-                ConfigStore.update(context) { config -> config.copy(hostAliveAt = at) }
+                ConfigStore.update(context, block = { config -> config.copy(hostAliveAt = at) }, profile = profile)
                 Bundle().apply { putBoolean(ConfigContract.KEY_OK, true) }
             }
 
             ConfigContract.METHOD_SIG_STATE -> {
                 // 调用方校验：provider 是导出的，不设限等于把「这台设备装了什么」告诉任何应用
-                if (!sigStateCallerAllowed(context)) {
+                // 广播路径显式传了 sending uid 就用它；没传则维持 provider 原有的 binder uid
+                if (!sigStateCallerAllowed(context, effectiveUid)) {
                     Bundle().apply { putBoolean(ConfigContract.KEY_OK, false) }
                 } else {
                     Bundle().apply {
@@ -326,16 +412,79 @@ class ConfigProvider : ContentProvider() {
      * [ConfigContract.METHOD_SIG_STATE] 的调用方校验：只允许本模块自己的进程和抖音读取。
      *
      * 授权位本身读不出敏感信息，但它暴露「这台设备上装了什么、是不是改包」，没理由对路过的应用开放。
-     * 按 uid 反查包名，包名无法伪造。
+     * 按 uid 反查包名，包名无法伪造。uid 由调用方给出：provider 走 binder，广播走 sending uid。
      */
-    private fun sigStateCallerAllowed(context: Context): Boolean {
-        val uid = android.os.Binder.getCallingUid()
+    private fun sigStateCallerAllowed(context: Context, uid: Int): Boolean {
+        // API < 29 的广播没有 sending uid：此时 Binder.getCallingUid() 只会是本进程 uid，
+        // 不能拿它当调用方，否则谁都能查授权状态，所以这里一律拒绝。
+        if (uid == CALLER_UID_UNKNOWN) return false
         if (uid == android.os.Process.myUid()) return true
         val packages = runCatching { context.packageManager.getPackagesForUid(uid) }.getOrNull()
-        return packages?.any { it == AuthGate.MODULE_PACKAGE || it == AuthGate.HOST_PACKAGE } == true
+        // 两个宿主版本都要能查授权位（play 版签名校验失败时也需要在 App 里授权）；
+        // 不能只认构建期 HOST_PACKAGE，否则 play 版永远走不到授权流程。
+        return packages?.any { pkg -> pkg == AuthGate.MODULE_PACKAGE || HostProfile.isHostPackage(pkg) } == true
     }
 
-    private fun emojiRoot(context: Context) = java.io.File(context.filesDir, "emoji")
+    /**
+     * 按 profile 给附属文件名加后缀：play 档追加 `_play`，插在扩展名 / `.next` 之前。
+     * 如 `emoji` → `emoji_play`、`sticker.next` → `sticker_play.next`、
+     * `sticker_meta.json` → `sticker_meta_play.json`。default 保持原名兼容历史数据。
+     */
+    private fun profileName(profile: String, baseName: String): String {
+        val suffix =
+            when (profile) {
+                HostProfile.PLAY -> "_play"
+                HostProfile.PUBLIC -> "_public"
+                else -> return baseName
+            }
+        val dot = baseName.indexOf('.')
+        return if (dot >= 0) {
+            baseName.substring(0, dot) + suffix + baseName.substring(dot)
+        } else {
+            baseName + suffix
+        }
+    }
+
+    /**
+     * 清理分档前的旧资源目录（emoji / sticker 无后缀版）。
+     * 这些内容与 public 档逐字节相同，是改造前的残留，纯重复占用（emoji 1.7M）。
+     * 幂等：只在旧目录存在且 public 已建立时删；只做一次（删掉后条件不再成立）。
+     */
+    private fun cleanupLegacyResourceDirs(context: Context) {
+        val root = context.filesDir
+        for (base in listOf("emoji", "sticker", "sticker.next")) {
+            val legacy = java.io.File(root, base)
+            val public = java.io.File(root, profileName(HostProfile.PUBLIC, base))
+            if (legacy.isDirectory && public.isDirectory) runCatching { legacy.deleteRecursively() }
+        }
+        // 去重前的旧头像真实文件转成指向公共池的软链接
+        for (profile in HostProfile.all()) {
+            com.worldmargin.autospark.app.config.ContentStore.dedupeDir(
+                context,
+                profileDir(context, profile, "avatars", cache = true),
+            )
+        }
+    }
+
+    /**
+     * 附属数据统一从这里取路径；[cache] = true 走 cacheDir（头像），否则 filesDir。
+     *
+     * 贴纸目录 / 表情包与账号无关，两版内容相同，统一落到 [HostProfile.PUBLIC] 档共享一份；
+     * 头像按会话走，仍按来源档各自独立。
+     */
+    fun profileDir(
+        context: Context,
+        profile: String,
+        baseName: String,
+        cache: Boolean = false,
+    ): java.io.File {
+        val shared = !cache && (baseName == "emoji" || baseName.startsWith("sticker"))
+        val effective = if (shared) HostProfile.PUBLIC else profile
+        val root = if (cache) context.cacheDir else context.filesDir
+        return java.io.File(root, profileName(effective, baseName))
+    }
+
+    private fun emojiRoot(context: Context, profile: String) = profileDir(context, profile, "emoji")
 
     // ------------------------------------------------------------ 贴纸缩略图
     // 两段式落地：新图先写暂存目录（B = files/sticker.next），确认这一版全部到齐后
@@ -345,31 +494,32 @@ class ConfigProvider : ContentProvider() {
     //       ② 不会有「A、B 各存一份」的长期双份；
     //       ③ key 是图片对象名的 md5，A 里已有同一份就不再收，重复下载为 0。
 
-    private fun stickerDir(context: Context) = java.io.File(context.filesDir, "sticker")
+    private fun stickerDir(context: Context, profile: String) = profileDir(context, profile, "sticker")
 
-    private fun stickerStage(context: Context) = java.io.File(context.filesDir, "sticker.next")
+    private fun stickerStage(context: Context, profile: String) = profileDir(context, profile, "sticker.next")
 
     /** 正式目录里的 index.json（没有 = 从没同步过一版）。 */
-    private fun stickerIndex(context: Context): org.json.JSONObject? =
+    private fun stickerIndex(context: Context, profile: String): org.json.JSONObject? =
         runCatching {
-            val file = java.io.File(stickerDir(context), "index.json")
+            val file = java.io.File(stickerDir(context, profile), "index.json")
             if (file.isFile) org.json.JSONObject(file.readText()) else null
         }.getOrNull()
 
-    /** 一批图逐张写进暂存目录；有一张失败就返回 false（整批会在下次触发时重来）。 */
     /** 头像落盘：key 必须是 32 位 md5（URL 的），文件名为 key.png，与 AvatarLoader 读取口径一致。 */
+    /** 目录按来源档分：play 宿主推来的头像进 `cache/avatars_play/`。 */
     private fun writeAvatars(
         context: Context,
         images: Bundle,
+        profile: String,
     ): Boolean {
         var ok = true
         images.keySet().forEach { key ->
             val bytes = images.getByteArray(key)
             if (key.matches(Regex("[0-9a-f]{32}")) && bytes != null && bytes.isNotEmpty() && bytes.size <= 512 * 1024) {
                 runCatching {
-                    val dir = java.io.File(context.cacheDir, "avatars")
-                    dir.mkdirs()
-                    java.io.File(dir, "$key.png").writeBytes(bytes)
+                    val dir = profileDir(context, profile, "avatars", cache = true)
+                    // 内容去重：相同头像只存一份到公共池，各档目录建软链接
+                    com.worldmargin.autospark.app.config.ContentStore.put(context, java.io.File(dir, "$key.png"), bytes)
                 }.onFailure { ok = false }
             } else {
                 ok = false
@@ -378,14 +528,16 @@ class ConfigProvider : ContentProvider() {
         return ok
     }
 
+    /** 一批图逐张写进暂存目录；有一张失败就返回 false（整批会在下次触发时重来）。 */
     private fun writeStickerImages(
         context: Context,
         images: Bundle,
+        profile: String,
     ): Boolean {
         var ok = true
         images.keySet().forEach { key ->
             val bytes = images.getByteArray(key)
-            if (bytes == null || !writeStickerImage(context, key, bytes)) ok = false
+            if (bytes == null || !writeStickerImage(context, key, bytes, profile)) ok = false
         }
         return ok
     }
@@ -394,17 +546,18 @@ class ConfigProvider : ContentProvider() {
         context: Context,
         key: String,
         bytes: ByteArray,
+        profile: String,
     ): Boolean {
         if (!key.matches(Regex("[0-9a-f]{32}"))) return false
         if (bytes.isEmpty() || bytes.size > 512 * 1024) return false
         return runCatching {
-            val live = java.io.File(stickerDir(context), "$key.img")
+            val live = java.io.File(stickerDir(context, profile), "$key.img")
             if (live.isFile && live.length() > 0) {
                 // A 里已经是同一份（key = 内容地址）：不必再收，顺手清掉暂存的重复
-                java.io.File(stickerStage(context), "$key.img").delete()
+                java.io.File(stickerStage(context, profile), "$key.img").delete()
                 return@runCatching true
             }
-            val dir = stickerStage(context)
+            val dir = stickerStage(context, profile)
             dir.mkdirs()
             val file = java.io.File(dir, "$key.img")
             if (file.isFile && file.length() == bytes.size.toLong()) return@runCatching true
@@ -426,12 +579,13 @@ class ConfigProvider : ContentProvider() {
         version: String,
         count: Int,
         keys: List<String>,
+        profile: String,
     ): Boolean =
         runCatching {
             val wanted = keys.filter { it.matches(Regex("[0-9a-f]{32}")) }.toHashSet()
             if (wanted.isEmpty()) return@runCatching false
-            val live = stickerDir(context)
-            val stage = stickerStage(context)
+            val live = stickerDir(context, profile)
+            val stage = stickerStage(context, profile)
             live.mkdirs()
 
             // B → A：同盘 rename；目标已存在（A 本来就有同一份）就丢掉 B 的那份
@@ -464,9 +618,9 @@ class ConfigProvider : ContentProvider() {
             true
         }.getOrDefault(false)
 
-    private fun emojiVersion(context: Context): String? =
+    private fun emojiVersion(context: Context, profile: String): String? =
         runCatching {
-            val file = java.io.File(emojiRoot(context), "version")
+            val file = java.io.File(emojiRoot(context, profile), "version")
             if (file.isFile) file.readText().trim().takeIf { it.isNotEmpty() } else null
         }.getOrNull()
 
@@ -477,12 +631,13 @@ class ConfigProvider : ContentProvider() {
         total: Int,
         offset: Long,
         chunk: ByteArray,
+        profile: String,
     ): Boolean =
         runCatching {
             // 两段式：先解到暂存目录（B = files/emoji.next），整包校验通过后再整体换进
             // 正式目录（A = files/emoji）。中途失败时 A 里的旧版本原样可用。
-            val root = emojiRoot(context)
-            val stageRoot = java.io.File(context.filesDir, "emoji.next")
+            val root = emojiRoot(context, profile)
+            val stageRoot = profileDir(context, profile, "emoji.next")
             val part = java.io.File(stageRoot, "$version.zip.part")
             val stageDir = java.io.File(stageRoot, version)
             if (index == 0) {
@@ -540,32 +695,4 @@ class ConfigProvider : ContentProvider() {
             }
             true
         }.getOrDefault(false)
-
-    override fun query(
-        uri: Uri,
-        projection: Array<out String>?,
-        selection: String?,
-        selectionArgs: Array<out String>?,
-        sortOrder: String?,
-    ): Cursor? = null
-
-    override fun getType(uri: Uri): String? = null
-
-    override fun insert(
-        uri: Uri,
-        values: ContentValues?,
-    ): Uri? = null
-
-    override fun delete(
-        uri: Uri,
-        selection: String?,
-        selectionArgs: Array<out String>?,
-    ): Int = 0
-
-    override fun update(
-        uri: Uri,
-        values: ContentValues?,
-        selection: String?,
-        selectionArgs: Array<out String>?,
-    ): Int = 0
 }

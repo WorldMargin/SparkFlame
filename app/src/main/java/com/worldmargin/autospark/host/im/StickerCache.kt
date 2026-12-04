@@ -78,11 +78,19 @@ object StickerCache {
             //    这一步要好几秒，期间不需要模块进程跟着；做完再推，占线时间才短
             //    （实测：进程被拉起后 6~8 秒就可能被 LMK 杀掉）。
             val fetched = ArrayList<Triple<String, StickerCatalog.Item, Fetch>>(byKey.size)
+            var failed = 0
             for ((key, item) in byKey) {
                 val result = ensure(context, key, item.staticUrl)
-                if (result is Fetch.Failed) return@runCatching Result(false)
+                if (result is Fetch.Failed) {
+                    failed++
+                    ModLog.w("贴纸网络失败，跳过：${item.name}")
+                    continue
+                }
                 fetched += Triple(key, item, result)
             }
+            // 部分失败不再整轮放弃：某张 CDN 抖动 / 429 / 5xx 不该挡住其余贴纸。
+            // 只要还有可用图就照常推送；下次刷新会重试失败的那些。
+            if (failed > 0) ModLog.w("贴纸本轮 $failed 张网络失败，已跳过，下次刷新重试")
 
             // ② 短促地把这一版推给模块：本地 IPC，分批走（单批 ~200KB，避免撞 transaction 上限）
             val pending = LinkedHashMap<String, ByteArray>()

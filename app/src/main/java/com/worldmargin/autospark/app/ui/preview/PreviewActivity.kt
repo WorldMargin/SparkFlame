@@ -13,6 +13,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.view.View
+import com.worldmargin.autospark.app.config.HostProfile
+import com.worldmargin.autospark.app.provider.ConfigOps
 import com.worldmargin.autospark.app.ui.common.DouyinStickers
 import org.json.JSONArray
 
@@ -140,7 +142,7 @@ class PreviewActivity : Activity() {
 
     private fun stickerUrl(name: String): String? =
         runCatching {
-            val file = java.io.File(filesDir, "sticker_catalog.json")
+            val file = ConfigOps.profileDir(this, HostProfile.current(this), "sticker_catalog.json")
             if (!file.isFile) return null
             val arr = JSONArray(file.readText())
             (0 until arr.length()).map { arr.optJSONObject(it) }

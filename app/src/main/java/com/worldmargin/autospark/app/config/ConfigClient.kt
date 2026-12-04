@@ -1,12 +1,22 @@
 package com.worldmargin.autospark.app.config
 
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.ResultReceiver
 import com.worldmargin.autospark.app.provider.ConfigContract
+import com.worldmargin.autospark.app.provider.ConfigOps
 import com.worldmargin.autospark.app.config.ConfigCodec
+import com.worldmargin.autospark.app.config.HostProfile
 import com.worldmargin.autospark.app.config.ConversationSnapshot
 import com.worldmargin.autospark.app.config.SparkConfig
 import com.worldmargin.autospark.app.provider.ConfigProvider
+import com.worldmargin.autospark.core.AuthGate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 抖音进程访问配置的客户端（走 ContentResolver → [ConfigProvider]）。
@@ -14,9 +24,66 @@ import com.worldmargin.autospark.app.provider.ConfigProvider
  * 所有方法都会在跨进程失败时安全返回，不抛出——宿主侧调用点只需处理 null/false。
  */
 object ConfigClient {
+    /**
+     * ResultReceiver 的回执线程。调用点可能在主线程同步等结果，用主线程 looper 回调会把自己锁死，
+     * 所以单独起一个线程（整个进程只起一次）。
+     */
+    private val rpcLooper: Looper by lazy {
+        HandlerThread("config-rpc").apply { start() }.looper
+    }
+
+    /**
+     * 显式广播调模块侧的 ConfigOps，同步等 ResultReceiver 回执。
+     *
+     * 不用 ContentProvider：play 版抖音没有 QUERY_ALL_PACKAGES，看不到模块 App，
+     * contentResolver.call 会报 Failed to find provider info；显式广播不受这个限制。
+     */
+    private fun callViaBroadcast(
+        context: Context,
+        method: String,
+        arg: String?,
+        extras: Bundle?,
+    ): Bundle? {
+        // 同进程（模块 App 自己）：直接调 ConfigOps，不走广播。
+        // 否则广播发给自己、主线程在 latch.await 等待，而 receiver 也在主线程分发——
+        // 必然等到 3 秒超时；onCreate + onResume 各一次就是 6 秒冷启动卡顿。
+        if (context.packageName == AuthGate.MODULE_PACKAGE) {
+            return runCatching {
+                ConfigOps.call(context, method, arg, extras, android.os.Process.myUid())
+                    .takeIf { it.getBoolean(ConfigContract.KEY_OK) }
+            }.getOrNull()
+        }
+        val latch = CountDownLatch(1)
+        var result: Bundle? = null
+        val receiver =
+            object : ResultReceiver(Handler(rpcLooper)) {
+                override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                    result = resultData
+                    latch.countDown()
+                }
+            }
+
+        val intent =
+            Intent(ConfigContract.ACTION_RPC)
+                .setPackage(AuthGate.MODULE_PACKAGE)
+                .putExtra(ConfigContract.KEY_METHOD, method)
+                .putExtra(ConfigContract.KEY_ARG, arg)
+                .putExtra(ConfigContract.KEY_EXTRAS, extras)
+                .putExtra(ConfigContract.KEY_RECEIVER, receiver)
+                // 自报来源包名：模块侧按此分档，避免 uid 反查在部分 ROM 上失效落错档
+                .putExtra(ConfigContract.KEY_SOURCE_PACKAGE, context.packageName)
+                .addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+
+        val sent = runCatching { context.sendBroadcast(intent); true }.getOrDefault(false)
+        // 模块进程冷启动 + 广播分发 + 回执，3 秒还没回来就按通道不可用处理
+        if (!sent || !latch.await(3, TimeUnit.SECONDS)) return null
+        // 与原 contentResolver.call 的调用方语义一致：失败 / 未知方法的 bundle 视为不可达
+        return result?.takeIf { it.getBoolean(ConfigContract.KEY_OK) }
+    }
+
     fun read(context: Context): SparkConfig? =
         runCatching {
-            val result = context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_READ, null, null)
+            val result = callViaBroadcast(context, ConfigContract.METHOD_READ, null, null)
             val json = result?.getString(ConfigContract.KEY_JSON) ?: return null
             ConfigCodec.decode(json)
         }.getOrNull()
@@ -27,7 +94,7 @@ object ConfigClient {
     ): Boolean =
         runCatching {
             val extras = Bundle().apply { putString(ConfigContract.KEY_JSON, ConfigCodec.encode(config)) }
-            context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_WRITE, null, extras)
+            callViaBroadcast(context, ConfigContract.METHOD_WRITE, null, extras)
                 ?.getBoolean(ConfigContract.KEY_OK) == true
         }.getOrDefault(false)
 
@@ -38,7 +105,7 @@ object ConfigClient {
      */
     fun sigAccepted(context: Context): Boolean? =
         runCatching {
-            val result = context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_SIG_STATE, null, null)
+            val result = callViaBroadcast(context, ConfigContract.METHOD_SIG_STATE, null, null)
                 ?: return null
             if (!result.getBoolean(ConfigContract.KEY_OK)) return null
             result.getBoolean(ConfigContract.KEY_ACCEPTED)
@@ -51,7 +118,7 @@ object ConfigClient {
     ): Boolean =
         runCatching {
             val extras = Bundle().apply { putString(ConfigContract.KEY_DAY, day) }
-            context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_MARK_SENT, conversationId, extras)
+            callViaBroadcast(context, ConfigContract.METHOD_MARK_SENT, conversationId, extras)
                 ?.getBoolean(ConfigContract.KEY_OK) == true
         }.getOrDefault(false)
 
@@ -63,7 +130,7 @@ object ConfigClient {
     ): Boolean =
         runCatching {
             val extras = Bundle().apply { putLong(ConfigContract.KEY_TIME, at) }
-            context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_NOTE, text, extras)
+            callViaBroadcast(context, ConfigContract.METHOD_NOTE, text, extras)
                 ?.getBoolean(ConfigContract.KEY_OK) == true
         }.getOrDefault(false)
 
@@ -74,7 +141,7 @@ object ConfigClient {
     ): Boolean =
         runCatching {
             val extras = Bundle().apply { putLong(ConfigContract.KEY_TIME, now) }
-            context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_PRUNE, null, extras)
+            callViaBroadcast(context, ConfigContract.METHOD_PRUNE, null, extras)
                 ?.getBoolean(ConfigContract.KEY_OK) == true
         }.getOrDefault(false)
 
@@ -85,7 +152,7 @@ object ConfigClient {
     ): Boolean =
         runCatching {
             val extras = Bundle().apply { putLong(ConfigContract.KEY_TIME, at) }
-            context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_TOUCH_HOST, null, extras)
+            callViaBroadcast(context, ConfigContract.METHOD_TOUCH_HOST, null, extras)
                 ?.getBoolean(ConfigContract.KEY_OK) == true
         }.getOrDefault(false)
 
@@ -98,14 +165,14 @@ object ConfigClient {
                 Bundle().apply {
                     putString(ConfigContract.KEY_JSON, ConfigCodec.encodeSnapshots(snapshots).toString())
                 }
-            context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_PUT_SNAPSHOTS, null, extras)
+            callViaBroadcast(context, ConfigContract.METHOD_PUT_SNAPSHOTS, null, extras)
                 ?.getBoolean(ConfigContract.KEY_OK) == true
         }.getOrDefault(false)
 
     /** 已同步的抖音表情资源版本。 */
     fun emojiVersion(context: Context): String? =
         runCatching {
-            context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_EMOJI_VERSION, null, null)
+            callViaBroadcast(context, ConfigContract.METHOD_EMOJI_VERSION, null, null)
                 ?.getString(ConfigContract.KEY_VERSION)
                 ?.takeIf { it.isNotBlank() }
         }.getOrNull()
@@ -117,7 +184,7 @@ object ConfigClient {
     ): Boolean =
         runCatching {
             val extras = Bundle().apply { putBundle(ConfigContract.KEY_IMAGES, images) }
-            context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_PUT_AVATARS, null, extras)
+            callViaBroadcast(context, ConfigContract.METHOD_PUT_AVATARS, null, extras)
                 ?.getBoolean(ConfigContract.KEY_OK) == true
         }.getOrDefault(false)
 
@@ -139,7 +206,7 @@ object ConfigClient {
                     putLong(ConfigContract.KEY_OFFSET, offset)
                     putByteArray(ConfigContract.KEY_BYTES, bytes)
                 }
-            context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_PUT_EMOJI_CHUNK, null, extras)
+            callViaBroadcast(context, ConfigContract.METHOD_PUT_EMOJI_CHUNK, null, extras)
                 ?.getBoolean(ConfigContract.KEY_OK) == true
         }.getOrDefault(false)
 
@@ -158,7 +225,7 @@ object ConfigClient {
                     putString("douyinVersion", douyinVersion)
                     putLong("at", System.currentTimeMillis())
                 }
-            context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_PUT_STICKERS, null, extras)
+            callViaBroadcast(context, ConfigContract.METHOD_PUT_STICKERS, null, extras)
                 ?.getBoolean(ConfigContract.KEY_OK) == true
         }.getOrDefault(false)
 
@@ -172,7 +239,7 @@ object ConfigClient {
     fun stickerAssets(context: Context): StickerAssets =
         runCatching {
             val result =
-                context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_STICKER_ASSETS, null, null)
+                callViaBroadcast(context, ConfigContract.METHOD_STICKER_ASSETS, null, null)
                     ?: return StickerAssets(null, 0)
             if (!result.getBoolean(ConfigContract.KEY_OK)) return StickerAssets(null, 0)
             StickerAssets(
@@ -199,7 +266,7 @@ object ConfigClient {
                     putString(ConfigContract.KEY_OP, ConfigContract.OP_PUT)
                     putBundle(ConfigContract.KEY_IMAGES, bundle)
                 }
-            context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_STICKER_ASSETS, null, extras)
+            callViaBroadcast(context, ConfigContract.METHOD_STICKER_ASSETS, null, extras)
                 ?.getBoolean(ConfigContract.KEY_OK) == true
         }.getOrDefault(false)
 
@@ -222,14 +289,14 @@ object ConfigClient {
                     putInt(ConfigContract.KEY_COUNT, count)
                     putStringArrayList(ConfigContract.KEY_KEYS, ArrayList(keys))
                 }
-            context.contentResolver.call(ConfigContract.URI, ConfigContract.METHOD_STICKER_ASSETS, null, extras)
+            callViaBroadcast(context, ConfigContract.METHOD_STICKER_ASSETS, null, extras)
                 ?.getBoolean(ConfigContract.KEY_OK) == true
         }.getOrDefault(false)
 
     /** 贴纸目录同步元信息：moduleVersion / douyinVersion / at。 */
     fun stickerMeta(context: Context): org.json.JSONObject? =
         runCatching {
-            val file = java.io.File(context.filesDir, "sticker_meta.json")
+            val file = ConfigOps.profileDir(context, HostProfile.current(context), "sticker_meta.json")
             if (file.isFile) org.json.JSONObject(file.readText()) else null
         }.getOrNull()
 

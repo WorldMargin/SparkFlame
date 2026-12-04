@@ -95,15 +95,61 @@ object ImBridge {
             .toString()
     }
 
-    /** SDKManager 语义链获取会话列表模型（宿主未就绪/链路变动时返回 null）。 */
+    /**
+     * SDKManager 语义链获取会话列表模型（宿主未就绪/链路变动时返回 null）。
+     *
+     * 国内版 41.4.0：`SDKManager.INSTANCE.getImSdkClient()` 取 client；
+     * play 版 41.1.0 该方法被混淆掉，client 直接放在 SDKManager 的静态字段里
+     * （实测 `SDKManager.r : IMSdkClient`），所以getter拿不到时按字段类型兜底。
+     */
     internal fun resolveConversationListModel(): Any? =
         runCatching {
             val sdkClass = Class.forName(SDK_MANAGER, false, HostRuntime.requireClassLoader())
-            val instance = sdkClass.getDeclaredField("INSTANCE").get(null)!!
-            val client = Reflect.getter(instance, "getImSdkClient") ?: return null
-            val service = Reflect.getter(client, "getIIMSdkModelService") ?: return null
-            Reflect.getter(service, "getConversationListModel")
-        }.getOrNull()
+            // play 版 SDKManager 没有 INSTANCE（client 直接是静态字段 .r），INSTANCE 失败不能抛异常中断整条链
+            val instance =
+                runCatching { Reflect.field(sdkClass, "INSTANCE") ?: sdkClass.getDeclaredField("INSTANCE").get(null) }.getOrNull()
+            val client =
+                (instance?.let { Reflect.getter(it, "getImSdkClient") })
+                    ?: findImSdkClient(sdkClass, instance)
+                    ?: run {
+                        ModLog.w("IM链路诊断: SDKManager 未找到 client（getter+字段都失败）")
+                        return null
+                    }
+            val service =
+                Reflect.getter(client, "getIIMSdkModelService")
+                    ?: run {
+                        ModLog.w("IM链路诊断: client 无 getIIMSdkModelService，方法: ${client.javaClass.methods.map { it.name }.filter { it.contains("Model") || it.contains("Service") }.take(12)}")
+                        return null
+                    }
+            val model = Reflect.getter(service, "getConversationListModel")
+            if (model == null) ModLog.w("IM链路诊断: service 无 getConversationListModel")
+            model
+        }.getOrElse {
+            ModLog.w("IM链路诊断: 异常 ${it.message}")
+            null
+        }
+
+    /**
+     * play 版兜底：在 SDKManager 上找 `IMSdkClient` 类型的字段（含混淆名，如 `.r`），
+     * 静态字段直接读、实例字段从 INSTANCE 读。按类型识别不看字段名。
+     */
+    private fun findImSdkClient(
+        sdkClass: Class<*>,
+        instance: Any?,
+    ): Any? {
+        val clientType =
+            runCatching { Class.forName("com.bytedance.im.core.mi.IMSdkClient", false, HostRuntime.requireClassLoader()) }.getOrNull()
+                ?: return null
+        return sdkClass.declaredFields
+            .firstOrNull { field ->
+                clientType.isAssignableFrom(field.type)
+            }?.let { field ->
+                runCatching {
+                    field.isAccessible = true
+                    field.get(if (java.lang.reflect.Modifier.isStatic(field.modifiers)) null else instance)
+                }.getOrNull()
+            }
+    }
 
     /** 单个会话 → JSON（身份 + 状态 + 最后消息 + 火花）。 */
     private fun extractConversation(

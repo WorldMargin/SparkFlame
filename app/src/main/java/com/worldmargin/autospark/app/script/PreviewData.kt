@@ -1,6 +1,8 @@
 package com.worldmargin.autospark.app.script
 
+import com.worldmargin.autospark.app.config.HostProfile
 import com.worldmargin.autospark.app.config.SparkConfig
+import com.worldmargin.autospark.app.provider.ConfigOps
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -106,7 +108,7 @@ object PreviewData {
     private fun stickerCatalog(context: android.content.Context?): String {
         if (context == null) return "[]"
         return runCatching {
-            val file = java.io.File(context.filesDir, "sticker_catalog.json")
+            val file = ConfigOps.profileDir(context, HostProfile.current(context), "sticker_catalog.json")
             if (!file.isFile) "[]" else file.readText()
         }.getOrDefault("[]")
     }

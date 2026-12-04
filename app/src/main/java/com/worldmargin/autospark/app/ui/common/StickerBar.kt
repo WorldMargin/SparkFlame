@@ -15,7 +15,9 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.worldmargin.autospark.app.config.HostProfile
 import com.worldmargin.autospark.app.editor.SparkEditor
+import com.worldmargin.autospark.app.provider.ConfigOps
 import com.worldmargin.autospark.app.ui.common.UiKit.COLOR_CARD
 import com.worldmargin.autospark.app.ui.common.UiKit.COLOR_TEXT
 import com.worldmargin.autospark.app.ui.common.UiKit.dp
@@ -90,14 +92,16 @@ object DouyinStickers {
 
 /** 互动贴纸目录（模块侧缓存，宿主同步过来的）。 */
 object InteractiveStickers {
-    @Volatile
-    private var cache: List<InteractiveSticker>? = null
+    /** 按档缓存，切档后不会拿到上一份的贴纸目录。 */
+    private val cache = mutableMapOf<String, List<InteractiveSticker>>()
 
+    @Synchronized
     fun items(context: Context): List<InteractiveSticker> {
-        cache?.let { return it }
+        val profile = HostProfile.current(context)
+        cache[profile]?.let { return it }
         val loaded =
             runCatching {
-                val file = java.io.File(context.filesDir, "sticker_catalog.json")
+                val file = ConfigOps.profileDir(context, profile, "sticker_catalog.json")
                 if (!file.isFile) return emptyList()
                 val array = org.json.JSONArray(file.readText())
                 (0 until array.length()).mapNotNull { index ->
@@ -107,7 +111,7 @@ object InteractiveStickers {
                     if (name.isBlank() || static.isBlank()) null else InteractiveSticker(name, static)
                 }
             }.getOrDefault(emptyList())
-        cache = loaded
+        cache[profile] = loaded
         return loaded
     }
 }

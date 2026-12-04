@@ -29,6 +29,19 @@ object AuthGate {
     /** 宿主包名（构建期注入；授权变更广播只发给它）。 */
     val HOST_PACKAGE: String get() = BuildConfig.HOST_PACKAGE
 
+    /**
+     * 支持的宿主包名集合（国内版 + play 版等）。一份 APK 通吃多渠道：
+     * [isHost] 用它判断"当前进程是不是宿主"，而不是只认 [HOST_PACKAGE]——
+     * play 版包名不同，若只认单个值会被误判成模块进程，签名校验读错 APK、授权位读串。
+     */
+    private val HOST_PACKAGES: Set<String> by lazy {
+        BuildConfig.HOST_PACKAGES.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+            .ifEmpty { setOf(HOST_PACKAGE) }
+    }
+
     /** 维护者与仓库：改包提示里展示，也用作「去仓库下载」的跳转目标。 */
     val MAINTAINER: String get() = BuildConfig.MAINTAINER
     val REPO_URL: String get() = BuildConfig.REPO_URL
@@ -232,7 +245,7 @@ object AuthGate {
         }
     }
 
-    private fun isHost(context: Context): Boolean = context.packageName == HOST_PACKAGE
+    private fun isHost(context: Context): Boolean = context.packageName in HOST_PACKAGES
 
     /**
      * 定位「当前这份代码」的 APK 文件。路径本身只用来读文件：

@@ -15,7 +15,9 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.webkit.WebViewAssetLoader
 import com.worldmargin.autospark.core.ModLog
+import com.worldmargin.autospark.app.config.HostProfile
 import com.worldmargin.autospark.app.config.SparkConfig
+import com.worldmargin.autospark.app.provider.ConfigOps
 import com.worldmargin.autospark.app.config.TemplateVar
 import com.worldmargin.autospark.app.script.SparkTypeScript
 import org.json.JSONObject
@@ -106,7 +108,10 @@ class MonacoSparkEditor(
                 .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(activity))
                 .addPathHandler(
                     "/files/emoji/",
-                    WebViewAssetLoader.InternalStoragePathHandler(activity, java.io.File(activity.filesDir, "emoji")),
+                    WebViewAssetLoader.InternalStoragePathHandler(
+                        activity,
+                        ConfigOps.profileDir(activity, HostProfile.current(activity), "emoji"),
+                    ),
                 )
                 .build()
         web.settings.javaScriptEnabled = true

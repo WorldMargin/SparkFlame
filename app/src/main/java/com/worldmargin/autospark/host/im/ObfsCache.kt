@@ -66,6 +66,12 @@ object ObfsCache {
     ): Boolean {
         val version = hostVersion(context)
         if (readCache(context, version) != null) return true
+        // 已知版本直接用内置符号：play 版 dex 极多（51 个 / 400MB+），全量扫描会卡死，
+        // 而这些版本类名已核实，不必扫。新版本仍走下面的 DexKit 扫描。
+        if (KNOWN_SYMBOLS.containsKey(version)) {
+            ModLog.i("命中已知符号表（$version），跳过 DexKit 扫描")
+            return true
+        }
         onProgress?.invoke("正在准备扫描环境…")
         if (!loadDexkit()) {
             ModLog.w("dexkit 不可用，跳过符号扫描")
@@ -87,10 +93,27 @@ object ObfsCache {
         return true
     }
 
+    /**
+     * 已知版本的符号兜底：DexKit 全量扫描在 play 版（51 个 dex / 400MB+）上极慢甚至卡死，
+     * 而这些版本的 IM 类名与国内版一致，直接用已知值，不必每次等扫描。
+     * 只在缓存未命中时用；新版本仍走 DexKit 扫描，避免混淆一变就失效。
+     */
+    private val KNOWN_SYMBOLS: Map<String, Symbols> =
+        mapOf(
+            // play 版 41.x：类名与国内版一致（已在 base.apk 的 dex 中核实存在）
+            "41.1.0:410100" to
+                Symbols(
+                    repoClass = "com.ss.android.ugc.aweme.im.sdk.core.IMUserRepository",
+                    fetcher = "getUser",
+                    requestClass = "com.ss.android.ugc.aweme.im.sdk.core.UserRequestParam",
+                    userClass = "com.ss.android.ugc.aweme.im.service.model.IMUser",
+                ),
+        )
+
     /** 只查缓存，不扫描。供运行时 resolve 使用（扫描已由 ensureReady 前置完成）。 */
     fun symbols(context: Context): Symbols? {
         val version = hostVersion(context)
-        return readCache(context, version)
+        return readCache(context, version) ?: KNOWN_SYMBOLS[version]
     }
 
     private fun hostVersion(context: Context): String =

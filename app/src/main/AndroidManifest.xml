@@ -31,6 +31,15 @@
             </intent-filter>
         </receiver>
 
+        <!-- 配置读写 RPC：显式广播 + ResultReceiver 回执，绕开 play 版抖音的包可见性限制 -->
+        <receiver
+            android:name=".app.provider.ConfigRpcReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.worldmargin.autospark.action.RPC" />
+            </intent-filter>
+        </receiver>
+
         <!-- 定时自启（v2）：setAlarmClock 定点唤醒，provider fork 抖音进程，不启动 Activity -->
         <receiver
             android:name=".app.provider.AutoWakeScheduler$WakeReceiver"

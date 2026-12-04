@@ -23,6 +23,9 @@ val modulePackage: String =
     providers.gradleProperty("spark.modulePackage").getOrElse("io.github.worldmargin.sparkflame")
 val hostPackage: String =
     providers.gradleProperty("spark.hostPackage").getOrElse("com.ss.android.ugc.aweme")
+// 支持的宿主包名列表（国内版 + play 版）：运行时按当前宿主包名动态适配，一份 APK 通吃
+val hostPackages: String =
+    providers.gradleProperty("spark.hostPackages").getOrElse(hostPackage)
 val maintainer: String =
     providers.gradleProperty("spark.maintainer").getOrElse("WorldMargin")
 val repoUrl: String =
@@ -159,6 +162,7 @@ android {
         // 模块标识一律通过 BuildConfig 注入，源码里不写死
         buildConfigField("String", "MODULE_PACKAGE", "\"$modulePackage\"")
         buildConfigField("String", "HOST_PACKAGE", "\"$hostPackage\"")
+        buildConfigField("String", "HOST_PACKAGES", "\"$hostPackages\"")
         buildConfigField("String", "MAINTAINER", "\"$maintainer\"")
         buildConfigField("String", "REPO_URL", "\"$repoUrl\"")
         buildConfigField("String", "SIGNATURE_SHA256", "\"$signatureSha256\"")

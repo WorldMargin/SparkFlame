@@ -10,8 +10,11 @@
 package com.worldmargin.autospark.host.im
 
 import android.content.Context
+import android.net.Uri
 import android.os.Bundle
+import android.util.Base64
 import com.worldmargin.autospark.app.config.ConfigClient
+import com.worldmargin.autospark.app.config.HostProfile
 import com.worldmargin.autospark.core.ModLog
 import java.io.File
 import java.security.MessageDigest
@@ -19,7 +22,7 @@ import java.security.MessageDigest
 /**
  * 会话头像：从抖音自己的本地缓存读取后推给模块 App。
  *
- * 模块不申请 INTERNET，AvatarLoader 只读 `cacheDir/avatars/<uid 的 md5>.png`；
+ * 模块不申请 INTERNET，AvatarLoader 只读 `cacheDir/avatars[_play]/<uid 的 md5>.png`；
  * 缓存会因卸载 / 更新丢掉，且抖音里换头像后内容会变。所以宿主在刷新快照时，
  * 直接从抖音的头像缓存目录按 URL 末段找文件、推给模块覆盖写入：
  *
@@ -46,6 +49,9 @@ object AvatarCache {
     /**
      * 把抖音已缓存的头像推给模块。返回本次推送的张数。
      *
+     * 来源档由本进程包名反查（见 [HostProfile.fromPackage]），广播的 sending uid 会
+     * 在模块侧再次按包名校验并决定落盘目录：play 宿主推来的图进 `cache/avatars_play/`。
+     *
      * [items] 是 (uid, url) 对：
      * - uid 是稳定标识，用作模块侧缓存 key —— 换头像 / URL 参数变化都不影响命中；
      * - url 只用来在抖音缓存目录里定位文件（文件名就是 URL 末段）。
@@ -59,8 +65,8 @@ object AvatarCache {
         // 抖音的 files 目录：宿主进程跑在抖音内，applicationInfo 就是抖音的
         val filesDir = context.applicationInfo.dataDir?.let { File(it, "files") } ?: return 0
         // 两个缓存目录都可能命中：720x720 优先，找不到再试 100x100（小图也比没有强）
+        // 目录不存在（play 版 41.x 用 Fresco cache）不提前返回：下面会走 URL 下载兜底
         val sources = DOUYIN_AVATAR_DIRS.map { File(filesDir, it) }.filter { it.isDirectory }
-        if (sources.isEmpty()) return 0
 
         var pushed = 0
         var batch = Bundle()
@@ -78,8 +84,15 @@ object AvatarCache {
             val file =
                 sources
                     .flatMap { dir -> candidates.map { File(dir, it) } }
-                    .firstOrNull { it.isFile } ?: continue
-            val bytes = runCatching { file.readBytes() }.getOrNull() ?: continue
+                    .firstOrNull { it.isFile }
+            // 缓存查找顺序：国内版 tc_effect 目录 → play 版 Fresco disk cache → URL 下载兜底。
+            // Fresco 文件名是 URI hash（与 URL 末段无关），按规则算出来直接读，省一次网络。
+            val bytes =
+                if (file != null) {
+                    runCatching { file.readBytes() }.getOrNull()
+                } else {
+                    frescoCache(context, url) ?: download(url)
+                } ?: continue
             if (bytes.isEmpty() || bytes.size > 512 * 1024) continue
             batch.putByteArray(keyOf(uid), bytes)
             batchBytes += bytes.size
@@ -92,9 +105,52 @@ object AvatarCache {
         if (batch.keySet().isNotEmpty()) {
             if (ConfigClient.putAvatars(context, batch)) pushed += batch.keySet().size
         }
-        if (pushed > 0) ModLog.i("头像同步 $pushed 张（按 uid 对应）")
+        if (pushed > 0) {
+            ModLog.i("头像同步 $pushed 张（按 uid 对应，来源 ${HostProfile.label(HostProfile.fromPackage(context.packageName))}）")
+        }
         return pushed
     }
+
+    /**
+     * play 版头像走 Fresco disk cache，文件名不是 URL 末段而是 URI hash：
+     *   key = "https://" + URL 的 path（去 host / 去 query）
+     *   id  = Base64(SHA-1(key), URL_SAFE | NO_WRAP | NO_PADDING)
+     *   目录 = abs(id.hashCode % 100)
+     * 两个 root（private / high_frequency）都要试，命中即读——纯本地，不走网络。
+     */
+    private val FRESCO_ROOTS =
+        listOf("im_private_fresco_cache", "im_high_frequency_fresco_cache")
+
+    private fun frescoCache(context: Context, url: String): ByteArray? {
+        val path = runCatching { Uri.parse(url).encodedPath }.getOrNull() ?: return null
+        val key = "https://$path"
+        val id =
+            Base64.encodeToString(
+                MessageDigest.getInstance("SHA-1").digest(key.toByteArray(Charsets.UTF_8)),
+                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+            )
+        val bucket = Math.abs(id.hashCode() % 100)
+        val cacheRoot = context.applicationInfo?.dataDir ?: return null
+        for (root in FRESCO_ROOTS) {
+            val file =
+                File(cacheRoot, "cache/picture/$root/v2.ols100.1/$bucket/$id.cnt")
+            if (file.isFile) {
+                val bytes = runCatching { file.readBytes() }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty() && bytes.size <= 512 * 1024) return bytes
+            }
+        }
+        return null
+    }
+
+    /** 按 URL 下载头像字节（本地 tc_effect / Fresco 缓存都没命中时的兜底）。 */
+    private fun download(url: String): ByteArray? =
+        runCatching {
+            val conn = java.net.URL(url).openConnection()
+            conn.connectTimeout = 3_000
+            conn.readTimeout = 3_000
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            conn.getInputStream().use { it.readBytes() }
+        }.getOrNull()
 
     private fun keyOf(uid: String): String =
         MessageDigest.getInstance("MD5")

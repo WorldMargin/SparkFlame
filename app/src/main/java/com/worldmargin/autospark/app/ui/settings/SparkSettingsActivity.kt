@@ -51,6 +51,7 @@ import com.worldmargin.autospark.app.script.PreviewData
 import com.worldmargin.autospark.app.script.SparkScriptEngine
 import com.worldmargin.autospark.app.config.ConfigClient
 import com.worldmargin.autospark.app.config.ConfigStore
+import com.worldmargin.autospark.app.config.HostProfile
 import com.worldmargin.autospark.app.config.SigStore
 import com.worldmargin.autospark.core.AuthGate
 import com.worldmargin.autospark.app.ui.common.UiKit.COLOR_ACCENT
@@ -309,6 +310,8 @@ class SparkSettingsActivity : Activity() {
                 if (intent?.action == ConfigContract.ACTION_SEND_DONE) {
                     awaitingSendResult = false
                     val summary = intent.getStringExtra(ConfigContract.EXTRA_SUMMARY).orEmpty()
+                    // 任一次成功发送都算引导完成（跨版本共享），不按档记
+                    if (Regex("已发\\s*([1-9]\\d*)").containsMatchIn(summary)) SigStore.markGuideSent(this@SparkSettingsActivity)
                     render()
                     AlertDialog
                         .Builder(this@SparkSettingsActivity)
@@ -336,6 +339,9 @@ class SparkSettingsActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 老用户此前只有国内版，引导进度从 default 档配置迁到共享 SigStore 一次即可。
+        // 之后所有版本共用 SigStore，不再按档读写引导。
+        SigStore.migrateGuideFrom(ConfigStore.load(this, HostProfile.DEFAULT), this)
         tab = intent.getIntExtra(EXTRA_TAB, TAB_SPARK).coerceIn(TAB_SPARK, TAB_SETTINGS)
         pageHost = column()
         navHost = column()
@@ -1144,7 +1150,7 @@ class SparkSettingsActivity : Activity() {
                 body.addView(
                     menuRow(UiKit.Icons.LIGHTBULB, "预览引导", "打开浮层，看当前进度") {
                         guidePreview = true
-                        ConfigStore.update(this) { it.copy(guideDismissed = false) }
+                        SigStore.setGuideDismissed(this, false)
                         tab = TAB_SPARK
                         subPage = null
                         render()
@@ -1154,7 +1160,7 @@ class SparkSettingsActivity : Activity() {
                 body.addView(
                     menuRow(UiKit.Icons.CLOSE, "隐藏引导", "收起胶囊；之后都在这里重新打开") {
                         guidePreview = false
-                        ConfigStore.update(this) { it.copy(guideDismissed = true) }
+                        SigStore.setGuideDismissed(this, true)
                         subPage = null
                         render()
                     },
@@ -1748,7 +1754,7 @@ class SparkSettingsActivity : Activity() {
         val synced = config.snapshots.isNotEmpty()
         val targeted = config.selectedIds().isNotEmpty() || config.snapshots.any { !it.isHidden && config.needsRenewal(it) }
         val templated = config.conversations.any { it.inheritFrom != null && it.inheritFrom != SparkConfig.BUILTIN_BLANK }
-        val sent = config.sentDays.isNotEmpty()
+        val sent = SigStore.guideSent(this)
         return listOf(
             GuideStep(injected, "模块已注入抖音", "在 LSPosed 里勾选抖音并重启，再打开抖音", "看说明") { openDocs() },
             GuideStep(synced, "刷新出会话", "打开一次抖音，等它把会话写回来", "去刷新") {
@@ -1768,10 +1774,10 @@ class SparkSettingsActivity : Activity() {
     private fun advancedSteps(config: SparkConfig): List<GuideStep> {
         val tagged = config.tags.isNotEmpty()
         val assigned = config.conversationTags.values.any { it.isNotEmpty() }
-        val searched = config.guideSearched
+        val searched = SigStore.guideSearched(this)
         val distinctTemplates = config.conversations.mapNotNull { it.inheritFrom }.filter { it != SparkConfig.BUILTIN_BLANK }.distinct().size
         val multiTemplate = distinctTemplates >= 2
-        val shared = config.guideShared
+        val shared = SigStore.guideShared(this)
         val customTemplate = config.groups.any { !it.id.startsWith(SparkConfig.BUILTIN_PREFIX) }
         val hasMacro = config.macros.isNotEmpty()
         val mounted = config.macros.any { it.appliesTo.isNotEmpty() || it.templateOnly.isNotEmpty() }
@@ -1825,7 +1831,7 @@ class SparkSettingsActivity : Activity() {
     private fun markGuideSearched(query: String) {
         if (query.isBlank() || guideSearchMarked) return
         guideSearchMarked = true
-        ConfigStore.update(this) { it.copy(guideSearched = true) }
+        SigStore.markGuideSearched(this)
     }
 
     /**
@@ -2046,7 +2052,7 @@ class SparkSettingsActivity : Activity() {
             bubble.visibility = View.GONE
             return
         }
-        if (config.guideDismissed && !guidePreview) {
+        if (SigStore.guideDismissed(this) && !guidePreview) {
             bubble.visibility = View.GONE
             return
         }
@@ -5071,6 +5077,31 @@ class SparkSettingsActivity : Activity() {
 
         if (!AuthGate.signatureOk(this)) body.addView(signatureWarningCard())
 
+        body.addView(sectionTitle("配置版本"))
+        body.addView(
+            menuRow(
+                UiKit.Icons.SWAP,
+                "当前：${HostProfile.label(HostProfile.current(this))}",
+                "转到${HostProfile.label(HostProfile.next(HostProfile.current(this)))}",
+            ) {
+                val current = HostProfile.current(this@SparkSettingsActivity)
+                val next = HostProfile.next(current)
+                AlertDialog
+                    .Builder(this@SparkSettingsActivity)
+                    .setTitle("切换到${HostProfile.label(next)}？")
+                    .setMessage(
+                        "管理界面将改为查看和编辑「${HostProfile.label(next)}」的配置与资源。" +
+                            "抖音各版本运行时仍自动使用自己那份，互不影响。",
+                    )
+                    .setPositiveButton("切换") { _, _ ->
+                        HostProfile.select(this@SparkSettingsActivity, next)
+                        render()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            },
+        )
+
         body.addView(sectionTitle("总开关"))
         body.addView(
             card().apply {
@@ -5129,7 +5160,7 @@ class SparkSettingsActivity : Activity() {
                 "新手引导",
                 when {
                     !guidePending -> "基础 $basicDone/${basicList.size} · 进阶 $advancedDone/${advancedList.size} · 全部完成，点这里预览"
-                    config.guideDismissed -> "已隐藏，点这里重新打开"
+                    SigStore.guideDismissed(this) -> "已隐藏，点这里重新打开"
                     else -> "基础 $basicDone/${basicList.size} · 进阶 $advancedDone/${advancedList.size}"
                 },
             ) { openSubPage(SUB_GUIDE) },

@@ -15,6 +15,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import com.worldmargin.autospark.BuildConfig
 import com.worldmargin.autospark.app.config.ConfigStore
 import java.util.Calendar
 
@@ -43,12 +44,34 @@ object AutoWakeScheduler {
     private const val JOB_INTERVAL_AGGRESSIVE = 15 * 60 * 1000L
     private const val JOB_INTERVAL_CONSERVATIVE = 2 * 60 * 60 * 1000L
 
-    /** 抖音 exported provider（主进程优先），调用即可 fork 抖音进程。 */
-    private val DOUYIN_URIS =
-        listOf(
-            "content://com.ss.android.ugc.aweme.depths.pre.load",
-            "content://com.ss.android.ugc.aweme.provider",
+    /**
+     * 宿主包名（运行时解析）：本类跑在模块 App 进程，context.packageName 是模块包名，
+     * 不能当宿主用。从构建期注入的 [BuildConfig.HOST_PACKAGES] 里挑一个设备上真实装了的：
+     * 两个都装时优先构建期默认的 [BuildConfig.HOST_PACKAGE]，都没装返回 null。
+     */
+    private fun resolveHostPackage(context: Context): String? {
+        val candidates =
+            BuildConfig.HOST_PACKAGES.split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .ifEmpty { listOf(BuildConfig.HOST_PACKAGE) }
+        fun isInstalled(pkg: String): Boolean =
+            runCatching { context.packageManager.getPackageInfo(pkg, 0) }.isSuccess
+        if (BuildConfig.HOST_PACKAGE in candidates && isInstalled(BuildConfig.HOST_PACKAGE)) {
+            return BuildConfig.HOST_PACKAGE
+        }
+        return candidates.firstOrNull { isInstalled(it) }
+    }
+
+    /** 按当前宿主包名拼 exported provider URI（主进程优先），调用即可 fork 宿主进程。 */
+    private fun douyinUris(context: Context): List<String> {
+        val host = resolveHostPackage(context) ?: BuildConfig.HOST_PACKAGE
+        return listOf(
+            "content://$host.depths.pre.load",
+            "content://$host.provider",
         )
+    }
 
     /** 按配置重排闹钟；开关关闭时取消。UI 的开关/时间选择器调用此方法。 */
     fun reschedule(context: Context) {
@@ -150,7 +173,7 @@ object AutoWakeScheduler {
 
         // provider fork 抖音进程（不受 BAL 限制）。
         var forked = false
-        for (uri in DOUYIN_URIS) {
+        for (uri in douyinUris(app)) {
             if (runCatching { app.contentResolver.getType(Uri.parse(uri)) }.isSuccess) {
                 forked = true
                 break
@@ -162,7 +185,7 @@ object AutoWakeScheduler {
             runCatching {
                 app.sendBroadcast(
                     Intent(ConfigContract.ACTION_AUTO_WAKE_FIRE)
-                        .setPackage("com.ss.android.ugc.aweme")
+                        .setPackage(resolveHostPackage(app) ?: BuildConfig.HOST_PACKAGE)
                         .putExtra("at", System.currentTimeMillis()),
                 )
             }

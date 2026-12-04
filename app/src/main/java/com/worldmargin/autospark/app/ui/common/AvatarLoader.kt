@@ -13,6 +13,8 @@ import android.util.LruCache
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.ImageView
+import com.worldmargin.autospark.app.config.HostProfile
+import com.worldmargin.autospark.app.provider.ConfigOps
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.Executors
@@ -47,8 +49,10 @@ object AvatarLoader {
         clipToCircle(view)
         val size = (sizeDp * context.resources.displayMetrics.density).toInt()
         view.tag = key
+        // 读哪一份由界面当前选中的档决定；内存 key 带上 profile，切档后不会串图
+        val profile = HostProfile.current(context)
         val placeholder = placeholder(name, size)
-        memory.get(memoryKey(key, size))?.let {
+        memory.get(memoryKey(profile, key, size))?.let {
             view.setImageBitmap(it)
             return
         }
@@ -56,10 +60,10 @@ object AvatarLoader {
         if (key.isBlank()) return
 
         pool.execute {
-            val cache = File(avatarDir(context), fileName(key))
+            val cache = File(avatarDir(context, profile), fileName(key))
             val bitmap = if (cache.isFile) decode(cache) else null
             if (bitmap == null) return@execute
-            memory.put(memoryKey(key, size), bitmap)
+            memory.put(memoryKey(profile, key, size), bitmap)
             main.post {
                 if (view.tag == key) view.setImageBitmap(bitmap)
             }
@@ -126,7 +130,9 @@ object AvatarLoader {
             BitmapFactory.decodeFile(file.absolutePath, options)
         }.getOrNull()
 
-    private fun avatarDir(context: Context): File = File(context.cacheDir, "avatars")
+    /** default → `cache/avatars`，play → `cache/avatars_play`。 */
+    private fun avatarDir(context: Context, profile: String): File =
+        ConfigOps.profileDir(context, profile, "avatars", cache = true)
 
     /** 用户 id 的 MD5 作为文件名，与宿主推送侧的 keyOf(uid) 一致。 */
     private fun fileName(key: String): String {
@@ -135,7 +141,8 @@ object AvatarLoader {
     }
 
     private fun memoryKey(
+        profile: String,
         key: String,
         size: Int,
-    ): String = "$key:$size"
+    ): String = "$profile:$key:$size"
 }

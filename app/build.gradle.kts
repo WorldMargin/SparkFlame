@@ -156,8 +156,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // 固定版本号：历史压缩后提交数会变小，不能再拿它当 versionCode（会触发降级安装失败）
-        versionCode = 11116
-        versionName = "v1.8.0"
+        versionCode = 11117
+        versionName = "v1.9.0"
 
         // 模块标识一律通过 BuildConfig 注入，源码里不写死
         buildConfigField("String", "MODULE_PACKAGE", "\"$modulePackage\"")

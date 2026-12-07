@@ -419,7 +419,7 @@ class VariableListActivity : Activity() {
                 SparkScriptEngine.renderSegments(
                     TemplateVarPrelude.of(vars) + pushes,
                     SparkPreview.variables(sample),
-                    PreviewData.env(config, sample?.conversationId, this),
+                    PreviewData.env(config, sample?.conversationId, this), this,
                 )
             }.getOrNull()
         if (outcome != null) {

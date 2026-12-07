@@ -101,6 +101,7 @@ object PreviewData {
             info = info.toString(),
             stickers = stickerCatalog(context),
             preview = true,
+            libs = config.libs,
         )
     }
 

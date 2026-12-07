@@ -121,6 +121,9 @@ object AutoSparkBridge {
             maxCommits = config.maxCommits,
             stickerPushMode = config.stickerPushMode,
             preview = false,
+            // 全挂 getter（装 getter 零开销，库本身懒加载）；不按引用过滤——
+            // 动态访问 ctx.libs[name] 抓不到字面量，过滤掉会彻底失效。
+            libs = config.libs,
         )
 
     /**
@@ -1301,6 +1304,7 @@ object AutoSparkBridge {
                         sandboxEnv(config, conversationId, conversations, only, ignoreSentToday),
                         templateNameOf(config, conversationId),
                         parentTemplateNameOf(config, conversationId),
+                        context,
                     )
                 }
                     .getOrElse { error ->

@@ -219,7 +219,7 @@ class TemplateEditActivity : Activity() {
                 SparkScriptEngine.renderSegments(
                     TemplateVarPrelude.of(vars) + program,
                     SparkPreview.variables(sample),
-                    PreviewData.env(config, groupId, this),
+                    PreviewData.env(config, groupId, this), this,
                 )
             }.getOrNull()
         if (preview != null) {

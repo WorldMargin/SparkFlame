@@ -27,6 +27,18 @@ object SparkTypeScript {
             builder.append("\t").append(function.name).append('(').append(params(function)).append("): any;\n")
         }
         builder.append("}\n")
+        // 用户 JS 库：只输出导入时提取的导出签名，绝不把库源码喂给编辑器（大库会拖垮语法分析）
+        builder.append("interface SparkLibs {\n")
+        config.libs.filter { it.enabled }.forEach { lib ->
+            builder.append("\t/** JS 库 ").append(escape(lib.name)).append("（只读导入） */\n")
+            builder.append("\t").append(property(lib.name)).append(": {\n")
+            lib.exports.forEach { name ->
+                builder.append("\t\t").append(property(name)).append("(...args: any[]): any;\n")
+            }
+            builder.append("\t};\n")
+        }
+        builder.append("\t[key: string]: any;\n")
+        builder.append("}\n")
         builder.append("interface SparkTemplateParent {\n")
         builder.append("\t/** 父模板 id（空白模板为 builtin:blank） */\n")
         builder.append("\tid: string;\n")
@@ -179,6 +191,8 @@ object SparkTypeScript {
         builder.append("\tsystem: SparkSystem;\n")
         builder.append("\t/** 自定义函数（在「宏/函数」页定义） */\n")
         builder.append("\tfunctions: SparkFunctions;\n")
+        builder.append("\t/** 用户 JS 库（只读导入，只含导出签名） */\n")
+        builder.append("\tlibs: SparkLibs;\n")
         builder.append("\t/** 模板变量（在模板编辑页的「变量」卡里定义） */\n")
         builder.append("\ttemplate: SparkTemplate;\n")
         builder.append("}\n")

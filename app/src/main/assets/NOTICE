@@ -125,6 +125,15 @@ Copyright 2026 WorldMargin
     `assets/LICENSE-LGPL-3.0.txt`（应用内「设置 → 关于 → 开源许可证」可查看）。
     用户可依照 LGPL 第 4 条替换该动态库。
 
+### lunar-javascript — MIT License
+
+    Copyright (c) 2018-2026 6tail <6tail@6tail.cn>
+    https://github.com/6tail/lunar-javascript
+
+    农历计算库，内置为只读 JS 库（`assets/libs/lunar.js`），用户可在
+    「宏/函数 → 库」导入使用。本项目只把原库的 UMD 包装改为纯 IIFE 导出，
+    算法源码未作改动。MIT 许可全文见 `assets/LICENSE-MIT-LUNAR.txt`。
+
 ### 其它依赖
 
 其余第三方库（如 AndroidX、libxposed 等）的许可声明见 APK 内

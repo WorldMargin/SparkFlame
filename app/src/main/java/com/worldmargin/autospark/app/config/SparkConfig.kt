@@ -113,6 +113,24 @@ data class UserFunction(
 }
 
 /**
+ * JS 库元数据（源码不进配置，单独存 `files/libs/<id>.js`）。
+ *
+ * 库体量可能是模板/宏总和的几十倍，放进 spark_config.json 会拖慢每次配置解析，
+ * 所以这里只存轻量元信息；源码由 [JsLibStore] 按 id 读写。
+ *
+ * [name] 是 `ctx.libs.<name>` 的标识符；[exports] 是导入时试执行提取出的导出方法名，
+ * 只用于编辑器补全（d.ts），不参与运行。
+ */
+data class JsLibMeta(
+    val id: String,
+    val name: String,
+    val exports: List<String> = emptyList(),
+    val size: Int = 0,
+    val enabled: Boolean = true,
+    val importedAt: Long = 0L,
+)
+
+/**
  * 继承来源：内置模板、自定义模板，或某个会话的派生模板。
  *
  * [parentId] 是「跟随谁」：内置模板用 `builtin:xxx`、自定义模板用模板 id；
@@ -199,6 +217,8 @@ data class SparkConfig(
     val macros: List<MacroScript> = emptyList(),
     /** 自定义函数：执行前注入成 `ctx.functions.<名字>`。 */
     val functions: List<UserFunction> = emptyList(),
+    /** JS 库元数据（源码不进配置，见 [JsLibStore]）：注入成 `ctx.libs.<name>`。 */
+    val libs: List<JsLibMeta> = emptyList(),
     /** 沙盒变量：脚本 `ctx.sandbox.setvar` 写下的 JSON 数据，按创建者归属。 */
     val sandbox: List<SandboxVar> = emptyList(),
     /** 会话标签（展示 / 筛选用，不参与发送决策）。 */
@@ -850,6 +870,7 @@ object ConfigCodec {
     private const val KEY_GUIDE_SHARED = "guideShared"
     private const val KEY_MACROS = "macros"
     private const val KEY_FUNCTIONS = "functions"
+    private const val KEY_LIBS = "libs"
     private const val KEY_TAGS = "tags"
     private const val KEY_CONVERSATION_TAGS = "conversationTags"
         private const val KEY_SANDBOX = "sandbox"
@@ -984,6 +1005,19 @@ object ConfigCodec {
             )
         }
 
+        val libs = JSONArray()
+        config.libs.forEach { lib ->
+            libs.put(
+                JSONObject()
+                    .put("id", lib.id)
+                    .put("name", lib.name)
+                    .put("exports", JSONArray(lib.exports))
+                    .put("size", lib.size)
+                    .put("enabled", lib.enabled)
+                    .put("importedAt", lib.importedAt),
+            )
+        }
+
         val tags = JSONArray()
         config.tags.forEach { item ->
             tags.put(
@@ -1010,6 +1044,7 @@ object ConfigCodec {
             .put(KEY_FORCED_SKIP, JSONArray(config.forcedSkip.toList()))
             .put(KEY_MACROS, macros)
             .put(KEY_FUNCTIONS, functions)
+            .put(KEY_LIBS, libs)
             .put(KEY_SANDBOX, sandbox)
             .put(KEY_TAGS, tags)
             .put(KEY_CONVERSATION_TAGS, conversationTags)
@@ -1144,6 +1179,25 @@ object ConfigCodec {
             }
         }
 
+        val libs = mutableListOf<JsLibMeta>()
+        root.optJSONArray(KEY_LIBS)?.let { array ->
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val name = item.optString("name").trim()
+                if (name.isEmpty()) continue
+                val exportsArray = item.optJSONArray("exports")
+                libs +=
+                    JsLibMeta(
+                        id = item.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                        name = name,
+                        exports = (0 until (exportsArray?.length() ?: 0)).mapNotNull { exportsArray?.optString(it) },
+                        size = item.optInt("size"),
+                        enabled = item.optBoolean("enabled", true),
+                        importedAt = item.optLong("importedAt"),
+                    )
+            }
+        }
+
         val tags = mutableListOf<SparkTag>()
         root.optJSONArray(KEY_TAGS)?.let { array ->
             for (index in 0 until array.length()) {
@@ -1183,6 +1237,7 @@ object ConfigCodec {
             forcedSkip = root.readIdSet(KEY_FORCED_SKIP),
             macros = macros,
             functions = functions,
+            libs = libs,
             sandbox = sandbox,
             tags = tags,
             conversationTags = conversationTags,

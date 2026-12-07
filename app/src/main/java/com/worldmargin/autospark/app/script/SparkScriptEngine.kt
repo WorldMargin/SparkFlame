@@ -7,6 +7,7 @@ import org.mozilla.javascript.ClassShutter
 import org.mozilla.javascript.Context
 import org.mozilla.javascript.ContextFactory
 import org.mozilla.javascript.Function
+import org.mozilla.javascript.Script
 import org.mozilla.javascript.Scriptable
 import org.mozilla.javascript.ScriptableObject
 import org.mozilla.javascript.Undefined
@@ -120,6 +121,8 @@ object SparkScriptEngine {
          *（写变量、删变量、挂载 / 摘掉宏），只把文案算出来。
          */
         val preview: Boolean = false,
+        /** 用户 JS 库元数据（源码单独存文件，由 JsLibBridge 懒加载）。 */
+        val libs: List<com.worldmargin.autospark.app.config.JsLibMeta> = emptyList(),
     ) {
         companion object {
             val EMPTY = SandboxEnv(emptyMap(), "[]")
@@ -163,18 +166,55 @@ object SparkScriptEngine {
         val inherit: Boolean,
     )
 
-    /** 沙盒：脚本不可见任何 Java 类。 */
-    private val denyJava = ClassShutter { false }
+    /** 沙盒：脚本不可见任何 Java 类。导入验证也复用它，保证试执行与真实执行环境一致。 */
+    internal val denyJava = ClassShutter { false }
 
-    /** 带时间预算的 ContextFactory：借指令计数回调实现超时中断。 */
-    private class TimeoutFactory(private val deadlineMs: Long) : ContextFactory() {
+    /**
+     * 进程级单例 ContextFactory：借指令计数回调实现超时中断。
+     *
+     * 必须单例——Rhino 编译出的 [org.mozilla.javascript.Script] 绑定 factory，
+     * 每次 new 会让缓存的 Script 跨 factory 失效（库 / MACROS / 函数都靠它缓存）。
+     * deadline 走 ThreadLocal：同一 factory 被多线程用时各算各的截止时间。
+     */
+    private object TimeoutFactory : ContextFactory() {
+        private val deadline = ThreadLocal<Long>()
+
+        fun enter(deadlineMs: Long): Context {
+            deadline.set(deadlineMs)
+            return enterContext()
+        }
+
         override fun observeInstructionCount(
             cx: Context,
             instructionCount: Int,
         ) {
-            if (System.currentTimeMillis() > deadlineMs) throw ScriptTimeoutException()
+            val end = deadline.get() ?: return
+            if (System.currentTimeMillis() > end) throw ScriptTimeoutException()
         }
     }
+
+    /**
+     * 编译结果缓存：Rhino 的 parse/compile 是重复执行里的大头，exec 很便宜。
+     * key 用源码本身（含空格换行）——同一份源码必得同一个 Script，内容变了自然换 key。
+     * 上限防止用户反复编辑函数导致缓存无限涨。
+     */
+    private val scriptCache = object : LinkedHashMap<String, Script>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Script>?): Boolean = size > 128
+    }
+
+    @Synchronized
+    private fun compiled(
+        cx: Context,
+        source: String,
+        name: String,
+    ): Script =
+        scriptCache[source] ?: cx.compileString(source, name, 1, null).also { scriptCache[source] = it }
+
+    /** 库源码是 IIFE 表达式，包成括号表达式编译，复用同一份编译缓存。 */
+    internal fun compileLib(
+        cx: Context,
+        source: String,
+    ): Script = compiled(cx, "($source)", "jslib")
 
     /**
      * 执行脚本并取回文案（不关心沙盒改动时用这个重载）。
@@ -185,7 +225,9 @@ object SparkScriptEngine {
     fun render(
         script: String,
         values: Map<String, Any?>,
-    ): String = renderFull(script, values, SandboxEnv.EMPTY.copy(preview = true), "", "").text
+        androidContext: android.content.Context? = null,
+        libs: List<com.worldmargin.autospark.app.config.JsLibMeta> = emptyList(),
+    ): String = renderFull(script, values, SandboxEnv.EMPTY.copy(preview = true, libs = libs), "", "", androidContext).text
 
     /**
      * 预览用重载：数据由 [PreviewData] 造好（只带正在预览的那个会话），
@@ -210,9 +252,9 @@ object SparkScriptEngine {
         env: SandboxEnv,
         templateName: String,
         parentTemplateName: String,
+        androidContext: android.content.Context? = null,
     ): Rendered {
-        val factory = TimeoutFactory(System.currentTimeMillis() + TIMEOUT_MS)
-        val cx = factory.enterContext()
+        val cx = TimeoutFactory.enter(System.currentTimeMillis() + TIMEOUT_MS)
         try {
             // 解释执行：避免运行时生成字节码（Android 上更稳）
             cx.optimizationLevel = -1
@@ -239,6 +281,10 @@ object SparkScriptEngine {
             ScriptableObject.putProperty(templateObject, VAR_PARENT_TEMPLATE, parentTemplateName)
             ScriptableObject.putProperty(ctxObject, VAR_OBJ, templateObject)
             ScriptableObject.putProperty(scope, CTX, ctxObject)
+            // 用户 JS 库：只装 getter，脚本第一次访问 ctx.libs.<name> 才加载
+            if (androidContext != null && env.libs.isNotEmpty()) {
+                JsLibBridge.install(androidContext, cx, ctxObject, env.libs, script)
+            }
             // 沙盒 / 系统接口的底层数据（JS 侧用 JSON.parse 展开）
             val state = cx.newObject(scope)
             ScriptableObject.putProperty(state, "dataJson", sandboxJson(env))
@@ -252,7 +298,7 @@ object SparkScriptEngine {
             ScriptableObject.putProperty(state, "convJson", env.conversations)
             ScriptableObject.putProperty(scope, SANDBOX_STATE_VAR, state)
 
-            cx.evaluateString(scope, MACROS, "macros", 1, null)
+            compiled(cx, MACROS, "macros").exec(cx, scope)
 
             // 结果统一按**列表**初始化：脚本用 `ctx.result.push("…")` 逐行添加。
             // 隐式赋值建立的是可配置的全局属性，用户随后写 var / let / const 也不会重声明报错。
@@ -388,8 +434,7 @@ object SparkScriptEngine {
     ): Rendered {
         if (callbacks.isEmpty()) return Rendered("", emptyList(), emptyList(), emptyList())
         val scope = callbacks.first().parentScope ?: return Rendered("", emptyList(), emptyList(), emptyList())
-        val factory = TimeoutFactory(System.currentTimeMillis() + TIMEOUT_MS)
-        val cx = factory.enterContext()
+        val cx = TimeoutFactory.enter(System.currentTimeMillis() + TIMEOUT_MS)
         try {
             cx.optimizationLevel = -1
             cx.languageVersion = Context.VERSION_ES6
@@ -450,7 +495,8 @@ object SparkScriptEngine {
         script: String,
         values: Map<String, Any?>,
         env: SandboxEnv,
-    ): Rendered = renderFull(script, values, env.copy(preview = true), "", "")
+        androidContext: android.content.Context? = null,
+    ): Rendered = renderFull(script, values, env.copy(preview = true), "", "", androidContext)
 
     /** 上下文成员说明：供界面展示、编辑器补全与类型定义生成。 */
     data class Doc(

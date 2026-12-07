@@ -98,6 +98,8 @@ object UiKit {
         const val TAG = "\uea66"
         const val INSERT = "\uec11"
         const val BOOK = "\ueaa4"
+        /** codicon library（U+EB9C，见 @vscode/codicons dist/codicon.css）：JS 库管理页图标。 */
+        const val LIBRARY = "\ueb9c"
         const val SERVER = "\ueba2"
         const val INFO = "\uea74"
         const val CHECK = "\ueab2"

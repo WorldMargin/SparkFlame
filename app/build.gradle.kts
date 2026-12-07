@@ -155,9 +155,14 @@ android {
         applicationId = modulePackage
         minSdk = 26
         targetSdk = 36
-        // 固定版本号：历史压缩后提交数会变小，不能再拿它当 versionCode（会触发降级安装失败）
-        versionCode = 11117
-        versionName = "v1.9.0"
+        // 版本码与版本号绑定：主*100000 + 次*10000 + 补丁*1000
+        // 例：1.9.1 → 191000，1.9.2 → 192000，2.0.0 → 200000。
+        // 只改下面三个数字即可，versionCode 自动随之单调递增（不再用提交数，压缩历史会降级）。
+        val versionMajor = 1
+        val versionMinor = 9
+        val versionPatch = 1
+        versionCode = versionMajor * 100000 + versionMinor * 10000 + versionPatch * 1000
+        versionName = "v$versionMajor.$versionMinor.$versionPatch"
 
         // 模块标识一律通过 BuildConfig 注入，源码里不写死
         buildConfigField("String", "MODULE_PACKAGE", "\"$modulePackage\"")

@@ -608,7 +608,7 @@ class ConversationEditActivity : Activity() {
                 SparkScriptEngine.renderSegments(
                     TemplateVarPrelude.of(vars) + program,
                     SparkPreview.variables(snapshot),
-                    PreviewData.env(config, conversationId, this),
+                    PreviewData.env(config, conversationId, this), this,
                 )
             }.getOrNull()
         if (rendered != null) {

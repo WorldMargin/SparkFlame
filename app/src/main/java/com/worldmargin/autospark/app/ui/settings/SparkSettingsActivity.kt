@@ -513,6 +513,18 @@ class SparkSettingsActivity : Activity() {
             }
 
             REQUEST_IMPORT_CONFIG -> loadImportSource(uri)
+
+            REQUEST_PICK_LIB -> {
+                val source =
+                    runCatching { contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } }
+                        .getOrNull()
+                if (source.isNullOrBlank()) {
+                    Toast.makeText(this, "读取库文件失败", Toast.LENGTH_SHORT).show()
+                } else {
+                    val guessed = data?.data?.lastPathSegment?.substringBeforeLast('.') ?: "mylib"
+                    confirmImportLib(guessed, source)
+                }
+            }
         }
     }
 
@@ -4438,20 +4450,176 @@ class SparkSettingsActivity : Activity() {
         return runCatching { SparkScriptEngine.render(
                 com.worldmargin.autospark.app.script.TemplateVarPrelude.of(vars) + program,
                 sample,
-                PreviewData.env(config, SparkPreview.sampleAt(config, sampleIndex)?.conversationId, this),
+                this,
+                config.libs,
             ) }
             .getOrElse { "（预览失败：" + (it.message ?: it.toString()) + "）" }
+    }
+
+    // ---------------------------------------------------------------- JS 库
+
+    private fun buildLibsSection(
+        config: SparkConfig,
+        body: android.widget.LinearLayout,
+        rows: MutableList<View>,
+    ) {
+        // 内置库：还没导入的显示「导入」卡片
+        com.worldmargin.autospark.app.config.JsLibStore.BUILTINS.forEach { builtin ->
+            if (config.libs.any { it.name == builtin.name }) return@forEach
+            body.addView(
+                card().apply {
+                    addView(text(builtin.name, 14f, COLOR_TEXT, bold = true))
+                    addView(
+                        row().apply {
+                            addView(
+                                iconButton(UiKit.Icons.INSERT, "", compact = true, hint = "导入") {
+                                    val meta = com.worldmargin.autospark.app.config.JsLibStore.importBuiltin(this@SparkSettingsActivity, builtin)
+                                    if (meta == null) {
+                                        Toast.makeText(this@SparkSettingsActivity, "内置库读取失败", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        ConfigStore.update(this@SparkSettingsActivity) { cfg ->
+                                            val samples = com.worldmargin.autospark.app.config.JsLibStore.sampleFunctionsFor(builtin)
+                                            val sampleIds = samples.map { it.id }.toSet()
+                                            cfg.copy(
+                                                libs = cfg.libs.filterNot { it.name == builtin.name } + meta,
+                                                functions = cfg.functions.filterNot { it.id in sampleIds } + samples,
+                                            )
+                                        }
+                                        render()
+                                        Toast.makeText(this@SparkSettingsActivity, "已导入 ${builtin.name}（含示例函数）", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+        if (config.libs.isEmpty()) return
+        config.libs.forEach { lib ->
+            val row =
+                card().apply {
+                    addView(
+                        text("${lib.name}  ·  ${lib.size / 1024} KB", 14f, COLOR_TEXT, bold = true),
+                    )
+                    addView(
+                        text(
+                            if (lib.exports.isEmpty()) "（无导出方法）" else "导出：${lib.exports.joinToString("、")}",
+                            12f, COLOR_DIM,
+                        ),
+                    )
+                    addView(
+                        text(
+                            "ctx.libs.${lib.name}  ·  ${if (lib.enabled) "启用" else "停用"}",
+                            11f, COLOR_DIM,
+                        ),
+                    )
+                    addView(
+                        row().apply {
+                            addView(
+                                iconButton(UiKit.Icons.SWAP, "", compact = true, hint = if (lib.enabled) "停用" else "启用") {
+                                    ConfigStore.update(this@SparkSettingsActivity) { cfg ->
+                                        cfg.copy(libs = cfg.libs.map { if (it.id == lib.id) it.copy(enabled = !it.enabled) else it })
+                                    }
+                                    render()
+                                },
+                            )
+                            addView(
+                                iconButton(UiKit.Icons.TRASH, "", compact = true, hint = "删除") {
+                                    AlertDialog.Builder(this@SparkSettingsActivity)
+                                        .setTitle("删除 JS 库 ${lib.name}？")
+                                        .setMessage("使用这个库的模板/宏会失效（调用处会得到 undefined）。")
+                                        .setPositiveButton("删除") { _, _ ->
+                                            com.worldmargin.autospark.app.config.JsLibStore.delete(this@SparkSettingsActivity, lib.id)
+                                            ConfigStore.update(this@SparkSettingsActivity) { cfg ->
+                                                cfg.copy(libs = cfg.libs.filterNot { it.id == lib.id })
+                                            }
+                                            render()
+                                        }
+                                        .setNegativeButton("取消", null)
+                                        .show()
+                                },
+                            )
+                        },
+                    )
+                }
+            body.addView(row)
+            rows += row
+        }
+    }
+
+    /** 导入 JS 库：名字 + 源码 → 沙盒试执行验证 → 存文件 + 写元数据。 */
+    /** 导入 JS 库：直接选 .js 文件，库名默认取文件名。 */
+    private fun showImportLibDialog() {
+        val intent =
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                type = "text/javascript,application/javascript,text/plain,*/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
+            }
+        runCatching { startActivityForResult(intent, REQUEST_PICK_LIB) }
+            .onFailure { Toast.makeText(this, "打不开文件选择器", Toast.LENGTH_SHORT).show() }
+    }
+
+    /** 选中文件后确认库名并导入（验证 + 写文件 + 写元数据）。 */
+    private fun confirmImportLib(
+        suggestedName: String,
+        source: String,
+    ) {
+        val input =
+            android.widget.EditText(this).apply {
+                setText(suggestedName)
+                hint = "库名（字母/数字/下划线/$ 开头）"
+            }
+        AlertDialog.Builder(this)
+            .setTitle("导入 JS 库")
+            .setMessage("库以只读方式保存，导入后不可编辑，只能删除重导。")
+            .setView(input)
+            .setPositiveButton("验证并导入", null)
+            .setNegativeButton("取消", null)
+            .create()
+            .apply {
+                setOnShowListener {
+                    getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                        val name = input.text.toString().trim()
+                        if (!com.worldmargin.autospark.app.script.JsLibImporter.validName(name)) {
+                            Toast.makeText(this@SparkSettingsActivity, "库名不合法", Toast.LENGTH_SHORT).show()
+                            return@setOnClickListener
+                        }
+                        val result = com.worldmargin.autospark.app.script.JsLibImporter.validate(source)
+                        if (result.error != null) {
+                            Toast.makeText(this@SparkSettingsActivity, result.error, Toast.LENGTH_LONG).show()
+                            return@setOnClickListener
+                        }
+                        val id = java.util.UUID.randomUUID().toString()
+                        com.worldmargin.autospark.app.config.JsLibStore.write(this@SparkSettingsActivity, id, source)
+                        ConfigStore.update(this@SparkSettingsActivity) { config ->
+                            val libs = config.libs.filterNot { it.name == name } +
+                                com.worldmargin.autospark.app.config.JsLibMeta(
+                                    id = id, name = name,
+                                    exports = result.exports,
+                                    size = source.toByteArray(Charsets.UTF_8).size,
+                                    importedAt = System.currentTimeMillis(),
+                                )
+                            config.copy(libs = libs)
+                        }
+                        dismiss()
+                        render()
+                        Toast.makeText(this@SparkSettingsActivity, "已导入：${result.exports.size} 个导出方法", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .show()
     }
 
     // ---------------------------------------------------------------- 宏/函数
 
     /**
-     * 宏/函数页：内层分「宏」「函数」两页（说明类内容都在使用文档里，界面只放列表与操作）。
+     * 宏/函数页：内层分「宏」「函数」「JS 库」三页（说明类内容都在使用文档里，界面只放列表与操作）。
      */
     private fun buildFunctionsPage(config: SparkConfig): View {
         val page = column().apply { setPadding(dp(16), 0, dp(16), dp(8)) }
         page.addView(
-            segmented(listOf("宏 ${config.macros.size}", "函数 ${config.functions.size}"), functionsPage) { index ->
+            segmented(listOf("宏 ${config.macros.size}", "函数 ${config.functions.size}", "库 ${config.libs.size}"), functionsPage) { index ->
                 if (index != functionsPage) {
                     functionsPage = index
                     render()
@@ -4472,6 +4640,8 @@ class SparkSettingsActivity : Activity() {
         val body = column().apply { setPadding(0, dp(8), 0, dp(16)) }
         if (functionsPage == PAGE_MACROS) {
             buildMacrosSection(config, body, rows)
+        } else if (functionsPage == PAGE_LIBS) {
+            buildLibsSection(config, body, rows)
         } else {
             buildFunctionsSection(config, body, rows)
         }
@@ -4487,6 +4657,8 @@ class SparkSettingsActivity : Activity() {
             bottomBar {
                 if (functionsPage == PAGE_MACROS) {
                     addView(iconButton(UiKit.Icons.METHOD, "新增宏", primary = true, compact = true) { openMacroEditor(null) })
+                } else if (functionsPage == PAGE_LIBS) {
+                    addView(iconButton(UiKit.Icons.LIBRARY, "导入 JS 库", primary = true, compact = true) { showImportLibDialog() })
                 } else {
                     addView(iconButton(UiKit.Icons.NAMESPACE, "新增函数", primary = true, compact = true) { openFunctionEditor(null) })
                 }
@@ -5271,6 +5443,7 @@ class SparkSettingsActivity : Activity() {
         /** 「宏/函数」页内的分页下标。 */
         const val PAGE_MACROS = 0
         const val PAGE_FUNCTIONS = 1
+        const val PAGE_LIBS = 2
 
         const val SUB_SEGMENTS = "segments"
         const val SUB_OVERVIEW = "overview"
@@ -5312,6 +5485,7 @@ class SparkSettingsActivity : Activity() {
         const val REQUEST_PICK_MEMBERS = 0x65
         const val REQUEST_PICK_CLONE = 0x66
         const val REQUEST_TAG_MEMBERS = 0x68
+        const val REQUEST_PICK_LIB = 0x69
 
         /** 从别处直接落到某个顶层标签（例如会话编辑页的「管理标签」）。 */
         const val EXTRA_TAB = "extra_tab"

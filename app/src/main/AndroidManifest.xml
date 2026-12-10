@@ -11,6 +11,16 @@
     <!-- Android 12+：setAlarmClock 需要精确闹钟权限，否则可能被 ROM 降级为模糊闹钟 -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
+    <!--
+        IPC 广播的 signature 权限：模块 App 定义并持有，抖音进程注册接收器时要求发送方必须有它。
+        系统按签名授予——只有本模块（同签名）发的广播能送达，第三方 App 发的在投递前就被系统丢弃，
+        连 receiver 都进不去。用于挡住外部 App 伪造 SEND_NOW 触发群发。
+    -->
+    <permission
+        android:name="${applicationId}.permission.IPC"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="${applicationId}.permission.IPC" />
+
     <application
         android:description="@string/spark_description"
         android:icon="@mipmap/ic_launcher"

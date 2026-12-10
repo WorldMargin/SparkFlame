@@ -23,12 +23,22 @@ import java.util.Locale
  */
 object WakeLog {
     private const val FILE_NAME = "wake_log.json"
+    private const val FILE_NAME_PLAY = "wake_log_play.json"
     private const val KEEP_DAYS = 2L
     private const val KEEP_MS = KEEP_DAYS * 24 * 60 * 60 * 1000L
 
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
 
-    private fun file(context: Context) = File(context.filesDir, FILE_NAME)
+    /** 按当前档分文件：play 版与国内版的自启日志互不混。 */
+    private fun file(context: Context): File {
+        val name =
+            if (com.worldmargin.autospark.app.config.HostProfile.current(context) == com.worldmargin.autospark.app.config.HostProfile.PLAY) {
+                FILE_NAME_PLAY
+            } else {
+                FILE_NAME
+            }
+        return File(context.filesDir, name)
+    }
 
     /** 一条自启记录。aliveMs = -1 表示尚在存活 / 未结算。 */
     data class Entry(

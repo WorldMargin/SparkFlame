@@ -1,11 +1,14 @@
 package com.worldmargin.autospark.app.provider
 
 import android.content.BroadcastReceiver
+import android.os.Build
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.Bundle
 import android.os.ResultReceiver
+import com.worldmargin.autospark.core.AuthGate
+import com.worldmargin.autospark.core.CallGuard
+import com.worldmargin.autospark.core.ModLog
 
 /**
  * 配置 RPC 的广播入口：抖音进程发显式广播过来，这里复用 [ConfigOps.call]，
@@ -28,8 +31,19 @@ class ConfigRpcReceiver : BroadcastReceiver() {
             }.getOrNull()
 
         // 广播是在本进程里直接分发的，Binder.getCallingUid() 只会拿到自己的 uid，
-        // 授权查询必须改用发送方 uid；拿不到就传哨兵值，让查询直接拒绝。
-        val callerUid = senderUid()
+        // 调用方鉴权必须用发送方 uid；拿不到就传哨兵值，鉴权会一律拒绝。
+        val callerUid = CallGuard.senderUid(this)
+
+        // 统一鉴权：uid 反查包名（模块 App / 两个宿主版本）+ 口令，双重。
+        // 挡住任意第三方 App 发 RPC 读写配置、注入会话、触发标记等。
+        val allow =
+            listOf(AuthGate.MODULE_PACKAGE) +
+                listOf("com.ss.android.ugc.aweme", "com.ss.android.ugc.aweme.mobile")
+        if (!CallGuard.allowed(context, callerUid, allow, intent = intent, allowUidUnknownWithToken = true)) {
+            ModLog.w("配置 RPC 拒绝：调用方未通过鉴权（uid=$callerUid）")
+            runCatching { receiver?.send(0, Bundle().apply { putBoolean(ConfigContract.KEY_OK, false) }) }
+            return
+        }
 
         val result =
             runCatching {
@@ -52,20 +66,4 @@ class ConfigRpcReceiver : BroadcastReceiver() {
         runCatching { receiver?.send(0, result) }
     }
 
-    /**
-     * 广播发送方 uid：API 34+ 用 [getSentFromUid]；API 29~33 用 getSendingUid()
-     * （compileSdk 37 的 stub 已移除这个方法，只能反射调）；API < 29 没有 sending uid，
-     * 直接返回哨兵值，让授权查询拒绝，不把本进程 uid 当成调用方。
-     */
-    private fun senderUid(): Int {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            return runCatching { getSentFromUid() }.getOrDefault(ConfigOps.CALLER_UID_UNKNOWN)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            return runCatching {
-                javaClass.getMethod("getSendingUid").invoke(this) as Int
-            }.getOrDefault(ConfigOps.CALLER_UID_UNKNOWN)
-        }
-        return ConfigOps.CALLER_UID_UNKNOWN
-    }
 }

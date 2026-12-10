@@ -2,6 +2,8 @@ package com.worldmargin.autospark.host.bridge
 
 import android.content.Context
 import com.worldmargin.autospark.app.config.ConfigClient
+import com.worldmargin.autospark.app.config.ConfigStore
+import com.worldmargin.autospark.app.config.HostProfile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -67,10 +69,44 @@ object HostTrace {
         text: String,
     ) = add(context, CAT_OTHER, text)
 
-    /** 清空宿主日志。 */
+    /** 清空宿主日志（宿主进程写：profile 由 sourcePackage 决定）。 */
     @Synchronized
     fun clear(context: Context) {
         ConfigClient.note(context, JSONArray().toString(), System.currentTimeMillis())
+    }
+
+    /**
+     * UI 侧（模块 App 进程）按当前界面选中的档读日志。
+     *
+     * 不能用 read()——它走 ConfigClient，同进程直连时 profile 固定 default，
+     * 会把 play 档的宿主日志读成国内版的。这里直接按 profile 读对应配置文件。
+     */
+    @Synchronized
+    fun readForUi(context: Context): List<Entry> {
+        val profile = HostProfile.current(context)
+        val text = ConfigStore.load(context, profile).hostNote
+        return parse(text)
+    }
+
+    /** UI 侧清日志：只清当前档，不动另一版。 */
+    @Synchronized
+    fun clearForUi(context: Context) {
+        val profile = HostProfile.current(context)
+        ConfigStore.update(context, { it.copy(hostNote = "", hostNoteAt = 0L) }, profile)
+    }
+
+    private fun parse(text: String): List<Entry> {
+        val arr = runCatching { if (text.isBlank()) JSONArray() else JSONArray(text) }.getOrDefault(JSONArray())
+        return (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let { o ->
+                Entry(
+                    at = o.optLong("at", 0L),
+                    round = o.optInt("round", 1),
+                    cat = o.optString("cat", CAT_OTHER),
+                    text = o.optString("text", ""),
+                )
+            }
+        }
     }
 
     private fun appendLocked(

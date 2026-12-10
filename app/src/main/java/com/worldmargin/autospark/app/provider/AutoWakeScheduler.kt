@@ -184,9 +184,11 @@ object AutoWakeScheduler {
         fun sendFlag() {
             runCatching {
                 app.sendBroadcast(
-                    Intent(ConfigContract.ACTION_AUTO_WAKE_FIRE)
-                        .setPackage(resolveHostPackage(app) ?: BuildConfig.HOST_PACKAGE)
-                        .putExtra("at", System.currentTimeMillis()),
+                    com.worldmargin.autospark.core.CallGuard.stamp(
+                        Intent(ConfigContract.ACTION_AUTO_WAKE_FIRE)
+                            .setPackage(resolveHostPackage(app) ?: BuildConfig.HOST_PACKAGE)
+                            .putExtra("at", System.currentTimeMillis()),
+                    ),
                 )
             }
         }

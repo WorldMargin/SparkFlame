@@ -72,6 +72,7 @@ object ConfigClient {
                 .putExtra(ConfigContract.KEY_RECEIVER, receiver)
                 // 自报来源包名：模块侧按此分档，避免 uid 反查在部分 ROM 上失效落错档
                 .putExtra(ConfigContract.KEY_SOURCE_PACKAGE, context.packageName)
+                .let { com.worldmargin.autospark.core.CallGuard.stamp(it) }
                 .addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
 
         val sent = runCatching { context.sendBroadcast(intent); true }.getOrDefault(false)

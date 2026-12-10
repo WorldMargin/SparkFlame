@@ -680,11 +680,22 @@ object AutoSparkBridge {
                     intent: Intent?,
                 ) {
                     val action = intent?.action
+                    // 调用方鉴权（uid 反查包名 + 口令）：宿主侧这些 receiver 全部 exported，
+                    // 不加校验则任意 App 都能调这些接口。只放行模块 App。
+                    val uid = com.worldmargin.autospark.core.CallGuard.senderUid(this)
+                    if (!com.worldmargin.autospark.core.CallGuard.allowed(
+                            context, uid, listOf(AuthGate.MODULE_PACKAGE), intent = intent,
+                            allowUidUnknownWithToken = true,  // 动态 receiver 拿不到 sending uid
+                        )
+                    ) {
+                        ModLog.w("宿主指令广播拒绝：$action 调用方未通过鉴权（uid=$uid）")
+                        return
+                    }
                     ConfigClient.touchHost(context, System.currentTimeMillis())
                     when (action) {
                         ConfigContract.ACTION_PING_HOST -> {
                             // 探活：立刻回执（界面拿到回执才认为宿主在线）
-                            runCatching { context.sendBroadcast(Intent(ConfigContract.ACTION_HOST_ALIVE)) }
+                            runCatching { context.sendBroadcast(com.worldmargin.autospark.core.CallGuard.stamp(Intent(ConfigContract.ACTION_HOST_ALIVE))) }
                                 .onFailure { ModLog.e("探活回执发送失败", it) }
                         }
 
@@ -702,6 +713,40 @@ object AutoSparkBridge {
                         ConfigContract.ACTION_SEND_NOW -> {
                             val targets = intent.getStringArrayListExtra(ConfigContract.EXTRA_TARGETS).orEmpty()
                             Thread({ sendNowAndNotify(context, targets) }, "spark-send").apply { isDaemon = true }.start()
+                        }
+
+                        ConfigContract.ACTION_SYMBOL_OP -> {
+                            val op = intent.getStringExtra("op") ?: "check"
+                            Thread(
+                                {
+                                    val result =
+                                        runCatching {
+                                            val oc = com.worldmargin.autospark.host.im.ObfsCache
+                                            // 先验证：通过就跳过重解析；不通过才重新解析再验证
+                                            var verify = JSONObject(oc.verifyJson(context))
+                                            var rescanned = false
+                                            if (op == "rescan" || (op == "check" && !verify.optBoolean("ok"))) {
+                                                oc.rescan(context)
+                                                rescanned = true
+                                                verify = JSONObject(oc.verifyJson(context))
+                                            }
+                                            JSONObject()
+                                                .put("op", op)
+                                                .put("rescanned", rescanned)
+                                                .put("verify", verify)
+                                                .put("status", JSONObject(oc.statusJson(context)))
+                                                .toString()
+                                        }.getOrElse { JSONObject().put("op", op).put("error", it.message ?: "异常").toString() }
+                                    runCatching {
+                                        context.sendBroadcast(
+                                            com.worldmargin.autospark.core.CallGuard.stamp(
+                                                Intent(ConfigContract.ACTION_SYMBOL_RESULT).putExtra("json", result),
+                                            ),
+                                        )
+                                    }.onFailure { ModLog.e("符号结果回执发送失败", it) }
+                                },
+                                "spark-symbol",
+                            ).apply { isDaemon = true }.start()
                         }
 
                         ConfigContract.ACTION_RES_SYNC -> {
@@ -753,16 +798,21 @@ object AutoSparkBridge {
                 addAction(ConfigContract.ACTION_SEND_NOW)
                 addAction(ConfigContract.ACTION_PING_HOST)
                 addAction(ConfigContract.ACTION_RES_SYNC)
+                addAction(ConfigContract.ACTION_SYMBOL_OP)
                 addAction(ConfigContract.ACTION_AUTO_WAKE_FIRE)
                 addAction("com.worldmargin.autospark.action.DUMP_STICKER")
                 addAction("com.worldmargin.autospark.action.TEST_STICKER")
             }
         runCatching {
+            // 要求发送方持有模块 App 的 signature 权限：只有同签名的模块 App 发的广播能投递进来，
+            // 第三方 App 的 SEND_NOW / REFRESH 等在系统投递前就被丢弃（连 onReceive 都进不去）。
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                context.registerReceiver(
+                    receiver, filter, ConfigContract.IPC_PERMISSION, null, Context.RECEIVER_EXPORTED,
+                )
             } else {
                 @Suppress("UnspecifiedRegisterReceiverFlag")
-                context.registerReceiver(receiver, filter)
+                context.registerReceiver(receiver, filter, ConfigContract.IPC_PERMISSION, null)
             }
         }.onFailure { ModLog.e("刷新会话广播注册失败", it) }
     }
@@ -800,7 +850,7 @@ object AutoSparkBridge {
         }
         runCatching {
             context.sendBroadcast(
-                Intent(ConfigContract.ACTION_SEND_DONE).putExtra(ConfigContract.EXTRA_SUMMARY, line),
+                com.worldmargin.autospark.core.CallGuard.stamp(Intent(ConfigContract.ACTION_SEND_DONE).putExtra(ConfigContract.EXTRA_SUMMARY, line)),
             )
         }.onFailure { ModLog.e("发送结果广播失败", it) }
     }
@@ -914,7 +964,7 @@ object AutoSparkBridge {
         val outcome = refreshSnapshot(context)
         HostTrace.add(context, HostTrace.CAT_RUN, if (outcome.ok) "手动刷新成功：${outcome.detail}" else "手动刷新失败：${outcome.detail}")
         if (!outcome.ok) return
-        runCatching { context.sendBroadcast(Intent(ConfigContract.ACTION_SNAPSHOT_UPDATED)) }
+        runCatching { context.sendBroadcast(com.worldmargin.autospark.core.CallGuard.stamp(Intent(ConfigContract.ACTION_SNAPSHOT_UPDATED))) }
             .onFailure { ModLog.e("快照更新广播发送失败", it) }
     }
 

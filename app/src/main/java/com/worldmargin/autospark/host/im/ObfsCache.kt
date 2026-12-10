@@ -14,6 +14,8 @@ package com.worldmargin.autospark.host.im
 
 import android.content.Context
 import com.worldmargin.autospark.core.ModLog
+import com.worldmargin.autospark.core.HostRuntime
+import org.json.JSONArray
 import org.json.JSONObject
 import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.query.FindMethod
@@ -115,6 +117,99 @@ object ObfsCache {
         val version = hostVersion(context)
         return readCache(context, version) ?: KNOWN_SYMBOLS[version]
     }
+
+    /** 强制重扫：删缓存并重新走 ensureReady（供 UI 手动触发）。 */
+    fun rescan(context: Context): Boolean {
+        runCatching { cacheFile(context).delete() }
+        return ensureReady(context)
+    }
+
+    /**
+     * 状态 JSON（供宿主状态页展示）：版本码、解析来源、符号详情、是否可反射验证。
+     * 只读，不触发扫描。
+     */
+    fun statusJson(context: Context): String {
+        val version = hostVersion(context)
+        val cached = readCache(context, version)
+        val fromKnown = KNOWN_SYMBOLS[version]
+        val source =
+            when {
+                cached != null -> "缓存"
+                fromKnown != null -> "已知表"
+                else -> "未就绪"
+            }
+        val sym = cached ?: fromKnown
+        val obj = JSONObject()
+        obj.put("version", version)
+        obj.put("source", source)
+        if (sym != null) {
+            obj.put("repoClass", sym.repoClass)
+            obj.put("fetcher", sym.fetcher)
+            obj.put("requestClass", sym.requestClass)
+            obj.put("userClass", sym.userClass)
+        } else {
+            obj.put("detail", "缓存未命中且不在已知表，需要 DexKit 扫描")
+        }
+        return obj.toString()
+    }
+
+    /**
+     * 验证符号在当前宿主里是否真实可用（Class.forName + 方法特征），返回 JSON。
+     * 只读校验，不改缓存。UI 用来区分「有符号但失效」和「正常」。
+     */
+    fun verifyJson(context: Context): String {
+        val version = hostVersion(context)
+        val sym = symbols(context)
+        val obj = JSONObject()
+        obj.put("version", version)
+        if (sym == null) {
+            obj.put("ok", false).put("items", JSONArray())
+            return obj.toString()
+        }
+        val loader =
+            runCatching { HostRuntime.requireClassLoader() }.getOrNull()
+        if (loader == null) {
+            obj.put("ok", false).put("items", JSONArray())
+            return obj.toString()
+        }
+        // 逐条验证：每条符号单独给 ok，UI 直接列条目 + ✓/✗，不堆文字日志
+        val repoOk =
+            runCatching { Class.forName(sym.repoClass, false, loader); true }.getOrDefault(false)
+        val userOk =
+            runCatching { Class.forName(sym.userClass, false, loader); true }.getOrDefault(false)
+        val reqOk =
+            runCatching { Class.forName(sym.requestClass, false, loader); true }.getOrDefault(false)
+        val fetchOk =
+            if (repoOk) {
+                runCatching {
+                    val repo = Class.forName(sym.repoClass, false, loader)
+                    repo.declaredMethods.any { m ->
+                        m.name == sym.fetcher && m.parameterCount == 2 &&
+                            m.parameterTypes[1].name == FUNCTION1 && m.returnType.name == sym.userClass
+                    }
+                }.getOrDefault(false)
+            } else false
+        val items =
+            JSONArray().apply {
+                put(item("仓库类", sym.repoClass, repoOk))
+                put(item("用户类", sym.userClass, userOk))
+                put(item("请求类", sym.requestClass, reqOk))
+                put(item("查询方法", sym.fetcher, fetchOk))
+            }
+        obj.put("ok", repoOk && userOk && reqOk && fetchOk)
+        obj.put("items", items)
+        return obj.toString()
+    }
+
+    private fun item(
+        name: String,
+        value: String,
+        ok: Boolean,
+    ): JSONObject =
+        JSONObject()
+            .put("name", name)
+            .put("value", value)
+            .put("ok", ok)
 
     private fun hostVersion(context: Context): String =
         runCatching {

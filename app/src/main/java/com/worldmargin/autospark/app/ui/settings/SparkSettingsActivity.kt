@@ -150,6 +150,12 @@ class SparkSettingsActivity : Activity() {
     private var lastRenderedSub: String? = null
     /** 上一次渲染的页面签名（tab|subPage），用于判断重绘是否同一页、能否恢复滚动位置。 */
     private var lastPageSignature: String? = null
+    /** 符号解析页：宿主张的状态/验证结果 JSON 与操作中的标记（页面重建不丢）。 */
+    private var symbolStatusJson: String? = null
+    private var symbolVerifyJson: String? = null
+    private var symbolBusy = false
+    private var symbolRescanned = false
+
     /** 自启日志筛选：来源 + 状态多选（空集=全部），跨重绘保持。 */
     private val wakeFilterSources = mutableSetOf<String>()
     private val wakeFilterStates = mutableSetOf<String>()
@@ -300,6 +306,27 @@ class SparkSettingsActivity : Activity() {
                 context: Context?,
                 intent: Intent?,
             ) {
+                // 回执广播也 exported：只接受宿主进程（uid 反查包名 + 口令），防伪造结果
+                val rcv = this
+                val uid = if (context != null) com.worldmargin.autospark.core.CallGuard.senderUid(rcv) else com.worldmargin.autospark.core.CallGuard.UID_UNKNOWN
+                if (context == null || !com.worldmargin.autospark.core.CallGuard.allowed(
+                        context, uid,
+                        listOf("com.ss.android.ugc.aweme", "com.ss.android.ugc.aweme.mobile"),
+                        intent = intent,
+                        allowUidUnknownWithToken = true,  // 动态 receiver 拿不到 sending uid
+                    )
+                ) return
+                if (intent?.action == ConfigContract.ACTION_SYMBOL_RESULT) {
+                    symbolBusy = false
+                    val json = intent.getStringExtra("json").orEmpty()
+                    runCatching { org.json.JSONObject(json) }.getOrNull()?.let { obj ->
+                        obj.optJSONObject("status")?.let { symbolStatusJson = it.toString() }
+                        obj.optJSONObject("verify")?.let { symbolVerifyJson = it.toString() }
+                        symbolRescanned = obj.optBoolean("rescanned")
+                    }
+                    refreshSubPage()
+                    return
+                }
                 if (intent?.action == ConfigContract.ACTION_HOST_ALIVE) {
                     hostAliveWaiter?.let { waiter ->
                         hostAliveWaiter = null
@@ -427,7 +454,7 @@ class SparkSettingsActivity : Activity() {
         if (now - lastResSyncAt < 10_000L) return
         lastResSyncAt = now
         runCatching {
-            sendBroadcast(Intent(ConfigContract.ACTION_RES_SYNC).setPackage(DOUYIN_PACKAGE))
+            sendBroadcast(com.worldmargin.autospark.core.CallGuard.stamp(Intent(ConfigContract.ACTION_RES_SYNC).setPackage(DOUYIN_PACKAGE)))
         }
     }
 
@@ -539,6 +566,7 @@ class SparkSettingsActivity : Activity() {
             addAction(ConfigContract.ACTION_SNAPSHOT_UPDATED)
             addAction(ConfigContract.ACTION_SEND_DONE)
             addAction(ConfigContract.ACTION_HOST_ALIVE)
+            addAction(ConfigContract.ACTION_SYMBOL_RESULT)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(snapshotReceiver, filter, Context.RECEIVER_EXPORTED)
@@ -705,8 +733,10 @@ class SparkSettingsActivity : Activity() {
         withHostOnline {
             awaitingSendResult = true
             sendBroadcast(
-                Intent(ConfigContract.ACTION_SEND_NOW)
-                    .putStringArrayListExtra(ConfigContract.EXTRA_TARGETS, ArrayList(targets)),
+                com.worldmargin.autospark.core.CallGuard.stamp(
+                    Intent(ConfigContract.ACTION_SEND_NOW)
+                        .putStringArrayListExtra(ConfigContract.EXTRA_TARGETS, ArrayList(targets)),
+                ),
             )
             Toast.makeText(this, "已请求发送，等待抖音返回结果…", Toast.LENGTH_SHORT).show()
             pageHost.postDelayed({
@@ -764,7 +794,7 @@ class SparkSettingsActivity : Activity() {
         callback: (Boolean) -> Unit,
     ) {
         hostAliveWaiter = callback
-        sendBroadcast(Intent(ConfigContract.ACTION_PING_HOST))
+        sendBroadcast(com.worldmargin.autospark.core.CallGuard.stamp(Intent(ConfigContract.ACTION_PING_HOST)))
         pageHost.postDelayed({
             hostAliveWaiter?.let { waiter ->
                 hostAliveWaiter = null
@@ -909,7 +939,7 @@ class SparkSettingsActivity : Activity() {
         // 日志中心 → 状态/自启日志：返回时回日志中心
         subPageBack =
             when {
-                subPage == SUB_LOGS && (key == SUB_HOST || key == SUB_WAKE) -> SUB_LOGS
+                subPage == SUB_LOGS && (key == SUB_HOST || key == SUB_WAKE || key == SUB_SYMBOLS) -> SUB_LOGS
                 else -> null
             }
         subPage = key
@@ -941,7 +971,113 @@ class SparkSettingsActivity : Activity() {
                 openSubPage(SUB_WAKE)
             },
         )
+        body.addView(
+            logJumpCard(UiKit.Icons.SEARCH, "符号解析", symbolCardSummary(), "版本码 / 解析状态 / 验证 / 手动重扫") {
+                openSubPage(SUB_SYMBOLS)
+            },
+        )
         return body
+    }
+
+    /** 符号解析卡片的摘要：优先显示验证状态，否则解析来源。 */
+    private fun symbolCardSummary(): String {
+        val v = runCatching { symbolVerifyJson?.let { org.json.JSONObject(it) } }.getOrNull()
+        if (v != null) {
+            val ok = v.optBoolean("ok")
+            return if (ok) "验证通过" else "验证失败：" + v.optString("detail").take(16)
+        }
+        val s = runCatching { symbolStatusJson?.let { org.json.JSONObject(it) } }.getOrNull()
+        if (s != null) return "来源：" + s.optString("source", "?") + " · " + s.optString("version", "")
+        return "点此查看"
+    }
+
+    /** 给宿主发符号解析指令（status / rescan / verify），结果走 ACTION_SYMBOL_RESULT 回执。 */
+    private fun requestSymbolOp(op: String) {
+        if (symbolBusy) return
+        withHostOnline {
+            symbolBusy = true
+            sendBroadcast(
+                com.worldmargin.autospark.core.CallGuard.stamp(
+                    Intent(ConfigContract.ACTION_SYMBOL_OP).putExtra("op", op),
+                ),
+            )
+            refreshSubPage()
+            pageHost.postDelayed({
+                if (symbolBusy) {
+                    symbolBusy = false
+                    refreshSubPage()
+                    Toast.makeText(this@SparkSettingsActivity, "符号操作超时：宿主未回执", Toast.LENGTH_SHORT).show()
+                }
+            }, 12_000L)
+        }
+    }
+
+    /** 符号解析子页：概览卡 + 验证按钮 + 逐条验证结果（每条独立 ✓/✗）。 */
+    private fun buildSymbolsPage(body: LinearLayout) {
+        val status = runCatching { symbolStatusJson?.let { org.json.JSONObject(it) } }.getOrNull()
+        val verify = runCatching { symbolVerifyJson?.let { org.json.JSONObject(it) } }.getOrNull()
+
+        body.addView(
+            card().apply {
+                addView(infoLine("宿主版本码", status?.optString("version") ?: verify?.optString("version") ?: "—"))
+                addView(infoLine("解析来源", status?.optString("source") ?: "—"))
+                val allOk = verify?.optBoolean("ok")
+                addView(
+                    infoLine(
+                        "验证结果",
+                        when (allOk) {
+                            true -> "全部通过"
+                            false -> "存在失败项"
+                            null -> "—"
+                        },
+                    ),
+                )
+                if (symbolRescanned) addView(infoLine("本次操作", "已重新解析"))
+            }.apply { (layoutParams as? LinearLayout.LayoutParams)?.bottomMargin = dp(10) },
+        )
+
+        body.addView(
+            row().apply {
+                addView(iconButton(UiKit.Icons.SEARCH, "查询", compact = true) { requestSymbolOp("status") }
+                    .apply { isEnabled = !symbolBusy })
+                addView(
+                    iconButton(UiKit.Icons.VERIFIED, "验证", compact = true, primary = true) { requestSymbolOp("check") }
+                        .apply { isEnabled = !symbolBusy },
+                )
+                addView(iconButton(UiKit.Icons.REFRESH, "重新解析", compact = true) { requestSymbolOp("rescan") }
+                    .apply { isEnabled = !symbolBusy })
+            }.apply { (layoutParams as? LinearLayout.LayoutParams)?.bottomMargin = dp(10) },
+        )
+
+        val items = verify?.optJSONArray("items")
+        if (items != null && items.length() > 0) {
+            body.addView(text("验证明细", 13f, COLOR_TEXT, bold = true).apply { setPadding(0, dp(4), 0, dp(6)) })
+            for (i in 0 until items.length()) {
+                val it = items.optJSONObject(i) ?: continue
+                val ok = it.optBoolean("ok")
+                body.addView(
+                    card().apply {
+                        addView(
+                            row().apply {
+                                addView(text(it.optString("name"), 14f, COLOR_TEXT, bold = true))
+                                addView(spacer())
+                                addView(
+                                    text(
+                                        if (ok) "✓ 通过" else "✗ 失败",
+                                        13f,
+                                        if (ok) COLOR_ACCENT else COLOR_WARN,
+                                        bold = true,
+                                    ),
+                                )
+                            },
+                        )
+                        addView(
+                            text(it.optString("value"), 12f, COLOR_DIM).apply { setPadding(0, dp(4), 0, 0) },
+                        )
+                    }.apply { (layoutParams as? LinearLayout.LayoutParams)?.bottomMargin = dp(7) },
+                )
+            }
+        }
     }
 
     /** 日志中心里的跳转卡片：图标 + 标题 + 右侧摘要 + 说明 + 箭头，整卡可点。 */
@@ -1040,10 +1176,12 @@ class SparkSettingsActivity : Activity() {
                 )
             }
 
+            SUB_SYMBOLS -> buildSymbolsPage(body)
+
             SUB_HOST -> {
                 // 结构化 JSON 日志：每条一个小卡片；分类多选筛选（空集=全部）。
                 val ht = com.worldmargin.autospark.host.bridge.HostTrace
-                val all = ht.read(this@SparkSettingsActivity)
+                val all = ht.readForUi(this@SparkSettingsActivity)
                 val cats = listOf(ht.CAT_INJECT, ht.CAT_AUTH, ht.CAT_IM, ht.CAT_SNAPSHOT, ht.CAT_RESOURCE, ht.CAT_RUN, ht.CAT_ERROR, ht.CAT_OTHER)
 
                 // 多选分类 chips：点选切换，可多选；全不选 = 全部
@@ -1055,7 +1193,7 @@ class SparkSettingsActivity : Activity() {
                         setPadding(0, 0, 0, dp(6))
                         addView(text("宿主状态 · ${entries.size} 条", 13f, COLOR_TEXT, bold = true))
                         addView(clearButton("清空宿主状态？", "只清空日志，不影响任何功能。") {
-                            ht.clear(this@SparkSettingsActivity)
+                            ht.clearForUi(this@SparkSettingsActivity)
                             refreshSubPage()
                         })
                     },
@@ -5291,7 +5429,7 @@ class SparkSettingsActivity : Activity() {
                 addView(
                     iconButton(UiKit.Icons.REFRESH, "刷新会话", primary = true, compact = true) {
                         withHostOnline {
-                            sendBroadcast(Intent(ConfigContract.ACTION_REFRESH_SNAPSHOT))
+                            sendBroadcast(com.worldmargin.autospark.core.CallGuard.stamp(Intent(ConfigContract.ACTION_REFRESH_SNAPSHOT)))
                             Toast.makeText(this@SparkSettingsActivity, "已请求刷新，请稍候…", Toast.LENGTH_SHORT).show()
                         }
                     },
@@ -5425,6 +5563,7 @@ class SparkSettingsActivity : Activity() {
                 SUB_EXPORT to "导出配置",
                 SUB_IMPORT to "导入配置",
                 SUB_HOST to "状态日志",
+                SUB_SYMBOLS to "符号解析",
                 SUB_WAKE to "自启日志",
                 SUB_LOGS to "日志中心",
                 SUB_GUIDE to "新手引导",
@@ -5453,6 +5592,7 @@ class SparkSettingsActivity : Activity() {
         const val SUB_EXPORT = "export"
         const val SUB_IMPORT = "import"
         const val SUB_HOST = "host"
+        const val SUB_SYMBOLS = "symbols"
         const val SUB_WAKE = "wake"
         const val SUB_LOGS = "logs"
         const val SUB_GUIDE = "guide"

@@ -71,6 +71,9 @@ object UiKit {
         const val TARGET = "\uebf8"
         const val CHECKLIST = "\ueab3"
 
+        /** codicon verified（盾牌+勾）：表示已验证。 */
+        const val VERIFIED = "\ueb77"
+
         /** 全选（list-selection）：长按工具条上「全选」用它。 */
         const val SELECTION = "\ueb85"
 

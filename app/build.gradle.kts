@@ -173,6 +173,9 @@ android {
         buildConfigField("String", "SIGNATURE_SHA256", "\"$signatureSha256\"")
         buildConfigField("String", "CONTENT_SHA256", "\"$contentSha256\"")
         buildConfigField("Boolean", "INTEGRITY_ENABLED", "${releaseSigning != null}")
+        // 进程间调用口令：模块 App 与宿主注入代码来自同一个 APK，编译期注入同一常量。
+        // 仅用于挡住随意进程发广播（uid 反查包名为第一道），不是防逆向的密钥。
+        buildConfigField("String", "IPC_TOKEN", "\"sf-ipc-7d4a9f21c6b8e035\"")
     }
 
     // 预生成的内容签名清单作为 assets 打进 APK

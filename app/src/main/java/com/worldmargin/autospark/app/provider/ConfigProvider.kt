@@ -15,6 +15,9 @@ import com.worldmargin.autospark.core.AuthGate
 
 /** 跨进程配置通道的契约常量（模块进程与抖音进程共用）。 */
 object ConfigContract {
+    /** 广播发送方权限（signature 级，模块 App 定义并持有）。宿主注册接收器时要求它。 */
+    val IPC_PERMISSION: String get() = com.worldmargin.autospark.BuildConfig.APPLICATION_ID + ".permission.IPC"
+
     /** authority 跟着 applicationId 走（manifest 里用 `${applicationId}.config`） */
     const val AUTHORITY = BuildConfig.APPLICATION_ID + ".config"
     val URI: Uri = Uri.parse("content://$AUTHORITY")
@@ -110,6 +113,12 @@ object ConfigContract {
      */
     const val ACTION_RES_SYNC = "com.worldmargin.autospark.action.RES_SYNC"
 
+    /** 管理界面 → 抖音进程：符号解析操作，extra["op"] = status / rescan / verify。 */
+    const val ACTION_SYMBOL_OP = "com.worldmargin.autospark.action.SYMBOL_OP"
+
+    /** 抖音进程 → 管理界面：符号解析结果，extra["json"]。 */
+    const val ACTION_SYMBOL_RESULT = "com.worldmargin.autospark.action.SYMBOL_RESULT"
+
     /** 写入宿主存活时间戳，Bundle["time"]。 */
     const val METHOD_TOUCH_HOST = "touchHost"
 
@@ -185,6 +194,18 @@ class ConfigProvider : ContentProvider() {
     ): Bundle {
         // 保留原有保护：provider 尚未 attach 时不分发，免得 NPE 变成调用方崩溃
         if (context == null) return Bundle().apply { putBoolean(ConfigContract.KEY_OK, false) }
+        // 鉴权：ContentProvider 的 calling uid 由系统 Binder 给出，无法伪造；
+        // 只放行模块自己与已知宿主包。广播路径另有口令校验（见 ConfigRpcReceiver）。
+        val uid = android.os.Binder.getCallingUid()
+        val allowed =
+            uid == android.os.Process.myUid() ||
+                runCatching { context!!.packageManager.getPackagesForUid(uid) }
+                    .getOrNull()
+                    ?.any { it == com.worldmargin.autospark.BuildConfig.MODULE_PACKAGE || HostProfile.isHostPackage(it) } == true
+        if (!allowed) {
+            com.worldmargin.autospark.core.ModLog.w("拒绝外部 provider 调用：uid=$uid method=$method")
+            return Bundle().apply { putBoolean(ConfigContract.KEY_OK, false) }
+        }
         return ConfigOps.call(context!!, method, arg, extras)
     }
 

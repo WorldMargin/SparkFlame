@@ -47,15 +47,23 @@ object DouyinStickers {
     @Volatile
     private var cachedVersion: String? = null
 
+    /**
+     * 表情资源根目录。写入端（ConfigProvider.emojiRoot）按 profile 分档，
+     * 表情包与账号无关被归到 public 档，落盘为 files/emoji_public/。
+     * 这里必须走同一个 profileDir，否则硬编码 files/emoji/ 永远读不到（表情面板空白）。
+     */
+    private fun emojiRoot(context: Context): java.io.File =
+        ConfigOps.profileDir(context, HostProfile.current(context), "emoji")
+
     private fun version(context: Context): String? =
         runCatching {
-            java.io.File(context.filesDir, "emoji/version").readText().trim().takeIf { it.isNotEmpty() }
+            java.io.File(emojiRoot(context), "version").readText().trim().takeIf { it.isNotEmpty() }
         }.getOrNull()
 
     fun items(context: Context): List<DouyinSticker> {
         val version = version(context) ?: return emptyList()
         if (version == cachedVersion) cache?.let { return it }
-        val dir = java.io.File(context.filesDir, "emoji/$version")
+        val dir = java.io.File(emojiRoot(context), version)
         val loaded =
             runCatching {
                 val array = org.json.JSONArray(java.io.File(dir, "catalog.json").readText())
@@ -75,6 +83,8 @@ object DouyinStickers {
     fun previewMapJson(context: Context): String {
         val version = version(context) ?: return "{}"
         val json = JSONObject()
+        // WebView 注册的 URL 前缀固定是 /files/emoji/（见 SparkEditor.init 的 AssetLoader），
+        // 它映射到真实目录 profileDir(...,"emoji")，这里不能改成真实目录名。
         items(context).forEach { item -> json.put(item.code, "/files/emoji/$version/" + item.asset) }
         return json.toString()
     }
@@ -84,7 +94,7 @@ object DouyinStickers {
         asset: String,
     ): Drawable? {
         val version = version(context) ?: return null
-        val file = java.io.File(context.filesDir, "emoji/$version/$asset")
+        val file = java.io.File(java.io.File(emojiRoot(context), version), asset)
         if (!file.isFile) return null
         return runCatching { Drawable.createFromPath(file.absolutePath) }.getOrNull()
     }

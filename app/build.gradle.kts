@@ -160,7 +160,7 @@ android {
         // 只改下面三个数字即可，versionCode 自动随之单调递增（不再用提交数，压缩历史会降级）。
         val versionMajor = 1
         val versionMinor = 9
-        val versionPatch = 1
+        val versionPatch = 2
         versionCode = versionMajor * 100000 + versionMinor * 10000 + versionPatch * 1000
         versionName = "v$versionMajor.$versionMinor.$versionPatch"
 
